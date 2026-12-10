@@ -110,6 +110,7 @@ const float S3_X0 = 4.0f;          // 씬 3: 다시 나타나는 자리(머리 x
 const float S3_GUIDE = 62.0f;      // 씬 3: 경계 드론 빛 안내 시작
 const float S4_T = 90.0f;          // 씬 4 시작: 넓은 바다에서 자유 유영 · 수로 해산
 const float S4_DISBAND = 90.5f;    // 씬 4: 경계 드론 해산 시작(출구 쪽부터)
+const float SHOW_END = 120.0f;     // 쇼 끝: 120초가 되면 모든 움직임이 멈춘다
 
 // 부캉이가 앞으로 나아가는 구간
 bool canMove(float t) { return (t >= SWIM_GO && t < S2_T) || (t >= S2_GO && t < S3_T) || t >= S3_GO; }
@@ -873,6 +874,8 @@ void processScenes() {
 }
 
 void step(float dt) {
+    if (simTime >= SHOW_END) return;          // 120초에서 그대로 멈춤
+    dt = std::min(dt, SHOW_END - simTime);
     simTime += dt;
     integrateSwim(simTime, dt);
     processScenes();
@@ -882,7 +885,7 @@ void step(float dt) {
 
 void seek(float t) {
     resetShow();
-    while (simTime < t) step(1.0f / 60);
+    while (simTime < std::min(t, SHOW_END)) step(1.0f / 60);
 }
 
 // ───────────── 카메라 ─────────────
