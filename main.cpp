@@ -65,25 +65,27 @@ float waveK = 2 * PI / 3.6f;       // 파수 k (파장 3.6 — 몸길이에 파�
 
 // ───────────── 유영 리듬 (힘 e 의 키프레임) ─────────────
 // 부캉이가 내는 힘 e(0~1)를 시각별 키프레임으로 정하고, 그 사이는 이징 보간한다.
-// 꼬리 치는 빈도 · 진폭 · 전진 속도가 모두 e 를 따른다 → 조심 → 멈칫 → 돌진 → 활주 → 순항
+// 꼬리 치는 빈도 · 진폭 · 전진 속도가 모두 e 를 따른다
+// 씬 1(30초): 제자리 유영 → 조심 → 멈칫 → 돌진 → 활주 → 회오리로 사라짐
+const float SWIM_GO = 13.0f;       // 이때부터 전진(그 전 10.5 ~ 13초는 제자리에서 헤엄)
 struct Key { float t, e; };
 const Key RHYTHM[] = {
-    {0.0f, 0.00f}, {11.0f, 0.00f},
-    {15.0f, 0.35f}, {20.0f, 0.35f},                  // 조심스럽게 전진
-    {21.0f, 0.04f},                                  // 멈칫 — 거의 멈춘다
-    {22.2f, 0.04f}, {22.5f, 0.45f}, {23.0f, 0.04f},  // 꼬리를 한 번 움찔
-    {24.4f, 0.04f}, {24.9f, 1.00f}, {27.5f, 1.00f},  // 돌진 — 꼬리를 세게 친다
-    {28.6f, 0.10f}, {31.5f, 0.10f},                  // 활주 — 꼬리를 멈추고 미끄러진다
-    {33.5f, 0.55f}, {99.0f, 0.55f},                  // 순항
+    {0.0f, 0.00f}, {10.5f, 0.00f},
+    {12.0f, 0.28f},                                  // 제자리 유영 — 꼬리를 풀며 기지개
+    {14.0f, 0.35f}, {17.0f, 0.35f},                  // 조심스럽게 전진
+    {17.7f, 0.04f},                                  // 멈칫 — 거의 멈춘다
+    {18.5f, 0.04f}, {18.8f, 0.45f}, {19.2f, 0.04f},  // 꼬리를 한 번 움찔
+    {19.9f, 0.04f}, {20.4f, 1.00f}, {22.6f, 1.00f},  // 돌진 — 꼬리를 세게 친다
+    {23.6f, 0.15f}, {25.0f, 0.15f},                  // 활주 — 꼬리를 멈추고 미끄러진다
+    {26.5f, 0.35f}, {99.0f, 0.35f},                  // 회오리로 사라지는 동안 천천히
 };
+const float VANISH_T = 25.0f;      // 사라지는 회오리 시작(꼬리부터)
 float effortAt(float t) {
     const int n = sizeof(RHYTHM) / sizeof(RHYTHM[0]);
     for (int i = 0; i + 1 < n; i++)
         if (t < RHYTHM[i + 1].t) {
             float u = (t - RHYTHM[i].t) / (RHYTHM[i + 1].t - RHYTHM[i].t);
-            float e = RHYTHM[i].e + (RHYTHM[i + 1].e - RHYTHM[i].e) * (u * u * (3 - 2 * u));
-            if (t > 33.5f) e += 0.08f * std::sin(0.7f * t);   // 순항 중 은은한 강약
-            return e;
+            return RHYTHM[i].e + (RHYTHM[i + 1].e - RHYTHM[i].e) * (u * u * (3 - 2 * u));
         }
     return RHYTHM[n - 1].e;
 }
@@ -110,6 +112,7 @@ struct Drone {
     float phi0 = 0, ringR = 0, ringY = 0;
     float tS = 0, sDur = 1;
     bool captured = false;  // 나선 시작 때 (고리 위치 − 목표) 오프셋을 한 번 잡아 둔다
+    float tE = 1e9f, eDur = 1;  // 사라지는 회오리 시작 시각 · 걸리는 시간
     V3 off0;
 };
 
@@ -216,7 +219,7 @@ void integrateSwim(float t, float dt) {
     curA += (targetA - curA) * std::min(1.0f, 3.0f * dt);
     swimPhase += 2 * PI * freq * dt;
     // 전진 속도: 힘을 내면 빠르게 붙고(2.0), 힘을 빼면 천천히 줄어든다(0.6) → 돌진 뒤 미끄러짐
-    float targetV = t < 11.0f ? 0.0f : 0.08f + 0.95f * effort;
+    float targetV = t < SWIM_GO ? 0.0f : 0.08f + 0.95f * effort;
     swimV += (targetV - swimV) * std::min(1.0f, (targetV > swimV ? 2.0f : 0.6f) * dt);
     headX += swimV * dt;
 }
@@ -279,7 +282,24 @@ V3 rotY(V3 v, float a) {
     return V3(c * v.x - s * v.z, v.y, s * v.x + c * v.z);
 }
 
+// 사라지는 회오리: 부캉이 몸 중심을 따라다니는 축 둘레를 돌며, 위로 올라가고 넓어진다
+V3 vanishRing(const Drone& d, float t, float u) {
+    float a = d.phi0 + VORTEX_W * 1.3f * t;
+    float r = d.ringR * (0.7f + 0.8f * u);
+    float y = SHARK_Y + 0.4f + (d.ringY - VORTEX_C.y) * 0.8f + 2.2f * u * u;
+    float cx = headX - SHARK_L * 0.45f;
+    return V3(cx + r * std::cos(a), y, r * std::sin(a));
+}
+
+// 사라지는 진행도 0 ~ 1 (꼬리부터 차례로)
+float vanishU(const Drone& d) { return clamp01((simTime - d.tE) / d.eDur); }
+
 V3 sharkDronePos(Drone& d, V3 target) {
+    if (simTime >= d.tE) {
+        // ③ 꼬리부터 감겨 올라가며 회오리로 흩어진다: 형상 자리 → 도는 고리로 이징 보간
+        float u = vanishU(d);
+        return lerp(target, vanishRing(d, simTime, u), smooth(u * 1.6f));
+    }
     if (simTime < d.tS) {
         // ① 흩어진 자리 → 도는 회오리 고리 위 자리로 선형 보간
         return lerp(d.start, ringPoint(d, simTime), smooth((simTime - d.t0) / d.dur));
@@ -296,7 +316,7 @@ V3 sharkDronePos(Drone& d, V3 target) {
 struct Scene { float t; const char* name; };
 const Scene SCENES[] = {
     {0.0f,  "씬 1 — 좁은 수로에서 유영하는 부캉이"},
-    {45.0f, "씬 2 — 부캉이를 보러 온 사람들 (준비 중)"},
+    {30.0f, "씬 2 — 부캉이를 보러 온 사람들 (준비 중)"},
 };
 const int SCENE_COUNT = sizeof(SCENES) / sizeof(SCENES[0]);
 const int SCENE_TOTAL = 4;
@@ -345,8 +365,10 @@ void resetShow() {
         d.phi0 = arm * 2 * PI / 3 + 3.6f * h + rnd(-0.12f, 0.12f);
         d.ringY = VORTEX_C.y + 0.9f + 1.5f * h;
         d.ringR = 0.8f + 1.3f * h + rnd(-0.06f, 0.06f);
-        d.tS = 6.3f + 2.2f * (p.off.x / SHARK_L) + rnd(0, 0.35f);   // 머리부터 차례로 내려앉는다
-        d.sDur = 2.6f;
+        d.tS = 6.0f + 1.8f * (p.off.x / SHARK_L) + rnd(0, 0.3f);    // 머리부터 차례로 내려앉는다(10.5초까지)
+        d.sDur = 2.4f;
+        d.tE = VANISH_T + 1.8f * (1 - p.off.x / SHARK_L) + rnd(0, 0.3f);   // 꼬리부터 감겨 올라간다
+        d.eDur = 2.8f;
         d.phase = rnd(0, 2 * PI);
         drones.push_back(d);
     }
@@ -375,7 +397,8 @@ Col mixCol(Col a, Col b, float t) {
 
 void updateDrones() {
     updateSpine();
-    float sharkOn = smooth((simTime - 8.0f) / 2.5f);   // 부캉이가 형상을 갖춘 뒤부터 반응
+    // 부캉이가 형상을 갖춘 뒤부터 반응하고, 회오리로 사라지면 반응도 잦아든다
+    float sharkOn = smooth((simTime - 8.0f) / 2.5f) * (1 - smooth((simTime - VANISH_T - 0.5f) / 2.5f));
     for (auto& d : drones) {
         float u = (simTime - d.t0) / d.dur;
         float e = smooth(u);
@@ -394,6 +417,9 @@ void updateDrones() {
             d.pos = sharkDronePos(d, sharkPoint(d.off));   // 회오리 → 나선 하강 → (움직이는) 형상 자리
             // 힘을 낼수록 몸 전체가 밝아진다(돌진 때 가장 밝게)
             d.bright = on * (0.72f + 0.10f * std::sin(3.0f * simTime + d.phase) + 0.25f * effort);
+            // 사라질 때: 감겨 올라가는 동안 한 번 밝게 반짝인 뒤 꺼진다
+            float v = vanishU(d);
+            if (v > 0) d.bright *= (1 + 0.5f * std::sin(PI * clamp01(v * 2))) * (1 - smooth((v - 0.4f) / 0.6f));
         }
     }
 }
