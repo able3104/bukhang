@@ -48,6 +48,7 @@ C++ + OpenGL(freeglut) + GLEW + GLSL 셰이더. 제안서(`Downloads/프로젝�
 | (2) 유영 리듬 | 힘 e(t) 키프레임 보간 → 빈도 f = 0.35 + 0.95e, 진폭 A = A₀(0.35 + 0.9e), 위상 φ = ∫2πf dt 누적. 전진 속도는 관성(가속 2.0 · 감속 0.6)으로 돌진 뒤 미끄러짐 | `effortAt`, `integrateSwim` |
 | (2) 선형 보간 | 이륙 · 집결 비행을 시작 위치 → (움직이는) 목표 위치로 Lerp + 이징 3u²−2u³ | `updateDrones`, `smooth` |
 | (3) 퐁 반사 | GLSL 셰이더에서 Ambient + Diffuse + Specular(광원 2개) — 바닥에 적용 | `VS`, `FS`, `drawFloor` |
+| 경계 드론 반응 | ① 근접: 몸 구간까지 거리 d 로 prox = exp(−d²/0.81) → 밝기 · 번짐 크기 증가, 색을 따뜻한 빛 → 청백색으로 보간. ② 물결: 몸 중심에서 거리 r 에 sin(φ − 1.4r) 가 꼬리 박자에 맞춰 퍼지고, 세기 (0.25 + 0.75e)·exp(−r/4.5) — 돌진 때 가장 크게. 높이 출렁임은 목표 위치에 더해 Lerp | `lineReaction`, `updateDrones` |
 | 드론 = 광원 | 가우시안 원형 텍스처 빌보드(큰 번짐 + 밝은 중심) + 가산 블렌딩, 깊이 쓰기 끔 | `drawGlow`, `buildGlowTexture` |
 
 ## 진행 단계

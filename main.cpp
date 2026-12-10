@@ -105,6 +105,7 @@ struct Drone {
     float bright = 0;     // 현재 LED 밝기
     float t0 = 0, dur = 1;// 집결 비행 시작 시각 · 걸리는 시간
     float phase = 0;      // 프로펠러 · 반짝임 위상
+    float size = 1;       // 빛 번짐 크기 배율
 };
 
 std::vector<Drone> drones;
@@ -301,20 +302,47 @@ void resetShow() {
     }
 }
 
+// ───────────── 경계 드론 반응 ─────────────
+// 부캉이가 지나가면 ① 몸 가까운 드론이 밝아지고 커지며 상어 빛으로 물들고(근접 반응)
+//                  ② 꼬리 박자에 맞춰 부캉이 중심에서 앞뒤로 물결이 퍼진다(높이 출렁 + 밝기)
+const Col C_REACT{0.70f, 0.88f, 1.00f};   // 부캉이 빛을 받은 색(청백색)
+struct LineReact { float prox, wave, lift; };
+
+LineReact lineReaction(float x) {
+    // 몸 구간(꼬리 headX − L ~ 머리 headX)까지의 x 거리
+    float d = std::max({0.0f, x - headX, (headX - SHARK_L) - x});
+    float prox = std::exp(-(d * d) / (0.9f * 0.9f));
+    // 물결: 몸 중심에서 거리 r 만큼 늦게 도착하는 사인파, 멀수록 약해진다
+    float r = std::fabs(x - (headX - SHARK_L * 0.5f));
+    float strength = (0.25f + 0.75f * effort) * std::exp(-r / 4.5f);
+    float w = std::sin(swimPhase - 1.4f * r);
+    return {prox, strength * std::max(0.0f, w), 0.24f * strength * w + 0.10f * prox};
+}
+
+Col mixCol(Col a, Col b, float t) {
+    return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t};
+}
+
 void updateDrones() {
     updateSpine();
+    float sharkOn = smooth((simTime - 8.0f) / 2.5f);   // 부캉이가 형상을 갖춘 뒤부터 반응
     for (auto& d : drones) {
-        V3 target = d.role == R_LINE ? d.off : sharkPoint(d.off);
         float u = (simTime - d.t0) / d.dur;
         float e = smooth(u);
-        // 선형 보간: 시작 위치 → (움직이는) 목표 위치
-        d.pos = lerp(d.start, target, e);
         float on = clamp01((simTime - d.t0) / (d.dur * 0.6f));
         if (d.role == R_LINE) {
-            // 경계 드론: 줄을 따라 천천히 흐르는 은은한 빛 물결
-            float ripple = 0.80f + 0.20f * std::sin(1.2f * simTime - 0.55f * d.off.x);
-            d.bright = on * ripple;
+            // 경계 드론: 줄을 따라 천천히 흐르는 은은한 빛 물결 + 부캉이 반응
+            float ready = sharkOn * smooth((simTime - d.t0 - d.dur) / 1.0f);   // 제자리에 선 뒤부터
+            LineReact r = lineReaction(d.off.x);
+            V3 target = d.off + V3(0, r.lift * ready, 0);
+            d.pos = lerp(d.start, target, e);   // 선형 보간: 대기 위치 → (출렁이는) 제자리
+            float ripple = 0.62f + 0.13f * std::sin(1.2f * simTime - 0.55f * d.off.x);
+            d.bright = on * std::min(1.0f, ripple + ready * (0.35f * r.prox + 0.35f * r.wave));
+            d.size = 1 + ready * (0.45f * r.prox + 0.25f * r.wave);
+            d.led = mixCol(C_LINE, C_REACT, ready * 0.85f * r.prox);
         } else {
+            V3 target = sharkPoint(d.off);
+            d.pos = lerp(d.start, target, e);   // 선형 보간: 시작 위치 → (움직이는) 목표 위치
             // 힘을 낼수록 몸 전체가 밝아진다(돌진 때 가장 밝게)
             d.bright = on * (0.72f + 0.10f * std::sin(3.0f * simTime + d.phase) + 0.25f * effort);
         }
@@ -473,8 +501,8 @@ void drawGlow() {
     const float gains[2] = {0.45f, 1.0f};
     glBegin(GL_QUADS);
     for (int pass = 0; pass < 2; pass++) {
-        V3 R = camRight * sizes[pass], U = camUp * sizes[pass];
         for (auto& d : drones) {
+            V3 R = camRight * (sizes[pass] * d.size), U = camUp * (sizes[pass] * d.size);
             // 카메라 바로 앞 드론은 번짐이 화면을 덮지 않도록 줄인다
             float nearFade = clamp01((len(d.pos - camEye) - 0.4f) / 1.4f);
             float b = d.bright * gains[pass] * nearFade;
