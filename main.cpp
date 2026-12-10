@@ -77,9 +77,24 @@ const Key RHYTHM[] = {
     {18.5f, 0.04f}, {18.8f, 0.45f}, {19.2f, 0.04f},  // 꼬리를 한 번 움찔
     {19.9f, 0.04f}, {20.4f, 1.00f}, {22.6f, 1.00f},  // 돌진 — 꼬리를 세게 친다
     {23.6f, 0.15f}, {25.0f, 0.15f},                  // 활주 — 꼬리를 멈추고 미끄러진다
-    {26.5f, 0.35f}, {99.0f, 0.35f},                  // 회오리로 사라지는 동안 천천히
+    {26.5f, 0.35f}, {30.0f, 0.35f},                  // 회오리로 사라지는 동안 천천히
+    // 씬 2(30 ~ 60초): 회오리로 다시 나타나 관람객 아래를 헤엄친다
+    {30.5f, 0.00f}, {38.6f, 0.00f},
+    {39.6f, 0.25f}, {41.0f, 0.35f}, {46.5f, 0.35f},  // 관람객 아래를 천천히
+    {47.2f, 1.00f}, {49.5f, 1.00f},                  // 돌진 — 관람객이 들썩이고 휴대폰 불빛
+    {50.6f, 0.15f}, {52.5f, 0.15f},                  // 활주
+    {53.5f, 0.35f}, {99.0f, 0.35f},
 };
-const float VANISH_T = 25.0f;      // 사라지는 회오리 시작(꼬리부터)
+const float VANISH_T = 25.0f;      // 씬 1: 사라지는 회오리 시작(꼬리부터)
+const float S2_T = 30.0f;          // 씬 2 시작
+const float S2_APPEAR = 31.0f;     // 씬 2: 부캉이가 회오리로 다시 모이기 시작
+const float S2_GO = 40.5f;         // 씬 2: 전진 시작
+const float S2_VANISH = 55.0f;     // 씬 2: 사라지는 회오리 시작
+const float S2_CHEER = 47.0f;      // 씬 2: 관람객 환호(휴대폰 불빛) 시작
+const float S2_X0 = -7.0f;         // 씬 2: 부캉이가 다시 나타나는 자리(머리 x)
+
+// 부캉이가 앞으로 나아가는 구간
+bool canMove(float t) { return (t >= SWIM_GO && t < S2_T) || t >= S2_GO; }
 float effortAt(float t) {
     const int n = sizeof(RHYTHM) / sizeof(RHYTHM[0]);
     for (int i = 0; i + 1 < n; i++)
@@ -97,7 +112,8 @@ float curA = 0;          // 현재 진폭
 float effort = 0;        // 현재 힘 e
 
 // ───────────── 드론 ─────────────
-enum Role { R_LINE, R_SHARK };
+enum Role { R_LINE, R_SHARK, R_CROWD };
+enum Part { P_BODY, P_HEAD, P_PHONE };
 
 struct Drone {
     Role role;
@@ -114,6 +130,8 @@ struct Drone {
     bool captured = false;  // 나선 시작 때 (고리 위치 − 목표) 오프셋을 한 번 잡아 둔다
     float tE = 1e9f, eDur = 1;  // 사라지는 회오리 시작 시각 · 걸리는 시간
     V3 off0;
+    int pid = -1;         // R_CROWD: 몇 번째 관람객인지
+    Part part = P_BODY;   // R_CROWD: 몸 · 머리 · 휴대폰
 };
 
 std::vector<Drone> drones;
@@ -219,7 +237,7 @@ void integrateSwim(float t, float dt) {
     curA += (targetA - curA) * std::min(1.0f, 3.0f * dt);
     swimPhase += 2 * PI * freq * dt;
     // 전진 속도: 힘을 내면 빠르게 붙고(2.0), 힘을 빼면 천천히 줄어든다(0.6) → 돌진 뒤 미끄러짐
-    float targetV = t < SWIM_GO ? 0.0f : 0.08f + 0.95f * effort;
+    float targetV = canMove(t) ? 0.08f + 0.95f * effort : 0.0f;
     swimV += (targetV - swimV) * std::min(1.0f, (targetV > swimV ? 2.0f : 0.6f) * dt);
     headX += swimV * dt;
 }
@@ -262,12 +280,13 @@ V3 sharkPoint(V3 off) {
 
 // ───────────── 소용돌이 집결 ─────────────
 // 회오리 축: 부캉이가 형상을 갖추는 자리의 몸 중심 위 수직선
-const V3 VORTEX_C(-6.5f - 4.0f * 0.45f, -0.55f, 0);
+// (씬마다 부캉이가 나타나는 자리가 달라서 변수로 둔다. ringY 는 축 기준 높이)
+V3 vortexC(HEAD_X0 - SHARK_L * 0.45f, SHARK_Y, 0);
 const float VORTEX_W = 2.2f;   // 회오리 회전 속도(rad/s)
 
 V3 ringPoint(const Drone& d, float t) {
     float a = d.phi0 + VORTEX_W * t;
-    return V3(VORTEX_C.x + d.ringR * std::cos(a), d.ringY, VORTEX_C.z + d.ringR * std::sin(a));
+    return V3(vortexC.x + d.ringR * std::cos(a), vortexC.y + d.ringY, vortexC.z + d.ringR * std::sin(a));
 }
 
 // 3차 Hermite: 0 → total 로 가되 시작 각속도 w0 · 끝 각속도 0 (돌던 속도를 이어받아 멈춘다)
@@ -286,7 +305,7 @@ V3 rotY(V3 v, float a) {
 V3 vanishRing(const Drone& d, float t, float u) {
     float a = d.phi0 + VORTEX_W * 1.3f * t;
     float r = d.ringR * (0.7f + 0.8f * u);
-    float y = SHARK_Y + 0.4f + (d.ringY - VORTEX_C.y) * 0.8f + 2.2f * u * u;
+    float y = SHARK_Y + 0.4f + d.ringY * 0.8f + 2.2f * u * u;
     float cx = headX - SHARK_L * 0.45f;
     return V3(cx + r * std::cos(a), y, r * std::sin(a));
 }
@@ -316,8 +335,132 @@ V3 sharkDronePos(Drone& d, V3 target) {
 struct Scene { float t; const char* name; };
 const Scene SCENES[] = {
     {0.0f,  "씬 1 — 좁은 수로에서 유영하는 부캉이"},
-    {30.0f, "씬 2 — 부캉이를 보러 온 사람들 (준비 중)"},
+    {S2_T,  "씬 2 — 부캉이를 보러 온 사람들"},
+    {60.0f, "씬 3 — 헤엄치면서 바다로 나가는 부캉이 (준비 중)"},
 };
+
+// ───────────── 관람객 (씬 2) ─────────────
+// 수로 난간 위 상공에 사람들의 머리 · 어깨 · 등(뒷모습)을 드론으로 세운다.
+// 사람 국소 좌표: x 오른쪽 · y 위 · z 뒤(사람은 −z 쪽 수로를 내려다본다), 원점 = 목 밑
+const Col C_CROWD{1.00f, 0.84f, 0.62f};    // 관람객: 따뜻한 흰빛
+const Col C_PHONE{0.92f, 0.96f, 1.00f};    // 휴대폰 화면 불빛
+const float CROWD_Z = CH_HALF + 1.4f;      // 난간 줄(수로 바깥, 카메라 쪽)
+const float CROWD_Y = 0.95f;               // 목 높이(난간 위 상공)
+
+struct Person {
+    V3 base;           // 목 밑 월드 위치
+    float scale;       // 키 배율(아이는 작게)
+    float yaw = 0;     // 고개 돌림(부캉이를 따라봄)
+    float phase;       // 숨쉬기 · 들썩임 위상
+    bool phone;        // 휴대폰을 드는 사람
+};
+std::vector<Person> crowd;
+
+struct LocalPt { V3 p; Part part; };
+
+std::vector<LocalPt> buildPersonShape(bool phone) {
+    std::vector<LocalPt> pts;
+    // 머리: 타원체 표면(피보나치 구 표본)
+    const int HN = 20;
+    for (int i = 0; i < HN; i++) {
+        float y = 1 - 2 * (i + 0.5f) / HN, r = std::sqrt(1 - y * y), a = i * 2.39996f;
+        pts.push_back({V3(0.20f * r * std::cos(a), 0.36f + 0.23f * y, 0.20f * r * std::sin(a)), P_HEAD});
+    }
+    pts.push_back({V3(0, 0.07f, 0.02f), P_BODY});   // 목
+    for (int side = -1; side <= 1; side += 2)       // 승모근: 목에서 어깨로 비스듬히 내려가는 선
+        for (int i = 1; i <= 2; i++) pts.push_back({V3(side * 0.14f * i, 0.07f - 0.035f * i, 0.04f), P_BODY});
+    // 어깨 · 등(뒷모습): 높이별로 카메라 쪽(+z)으로 볼록한 등판 호를 따라 점을 놓는다(앞쪽 반은 안 보이므로 생략)
+    // 윗몸은 수로 쪽(−z)으로 숙인다
+    const float RY[6] = {-0.02f, -0.18f, -0.36f, -0.55f, -0.74f, -0.93f};
+    const float RW[6] = {0.44f, 0.42f, 0.37f, 0.32f, 0.28f, 0.26f};   // 어깨가 넓고 허리로 좁아진다
+    const int RN[6] = {9, 8, 7, 7, 6, 6};
+    for (int k = 0; k < 6; k++)
+        for (int i = 0; i < RN[k]; i++) {
+            float x = RW[k] * (-1 + 2 * (i + 0.5f * (k % 2 ? 1.0f : 0.5f)) / RN[k]);
+            if (std::fabs(x) > RW[k]) continue;
+            float bulge = 0.14f * std::sqrt(std::max(0.0f, 1 - (x / RW[k]) * (x / RW[k])));
+            float lean = -0.28f * (RY[k] + 0.93f);
+            pts.push_back({V3(x, RY[k], lean + bulge), P_BODY});
+        }
+    // 팔: 어깨에서 난간 위 손까지(난간에 팔을 걸친 자세)
+    for (int side = -1; side <= 1; side += 2)
+        for (int i = 1; i <= 4; i++) {
+            V3 p = lerp(V3(side * 0.46f, -0.04f, -0.02f), V3(side * 0.30f, -0.55f, -0.55f), i / 4.0f);
+            pts.push_back({p, P_BODY});
+        }
+    if (phone) pts.push_back({V3(0.30f, -0.52f, -0.58f), P_PHONE});   // 오른손 휴대폰(평소엔 꺼짐)
+    return pts;
+}
+
+// 사람 국소 좌표 → 월드: 머리는 목 기준으로 숙이고(pitch) 고개를 돌린다(yaw), 몸은 고개의 30 %만 돈다
+V3 personPoint(const Person& P, V3 p, Part part, float t) {
+    float raise = smooth((t - S2_CHEER) / 0.8f) * (1 - smooth((t - S2_CHEER - 5.0f) / 1.0f));
+    if (part == P_PHONE)   // 휴대폰: 손 → 얼굴 앞 위로 들어 올린다
+        p = lerp(p, V3(0.24f, 0.36f, -0.42f), raise);
+    float yawBody = 0.3f * P.yaw;
+    if (part == P_HEAD) {
+        V3 q = p - V3(0, 0.07f, 0);
+        float c = std::cos(0.15f), s = std::sin(0.15f);                  // 수로를 내려다보게 살짝 숙임
+        q = V3(q.x, c * q.y + s * q.z, -s * q.y + c * q.z);
+        p = rotY(q, -(P.yaw - yawBody)) + V3(0, 0.07f, 0);
+    }
+    p = rotY(p, -yawBody) * P.scale;
+    float breath = 0.015f * std::sin(1.4f * t + P.phase);
+    float cheer = 0.07f * raise * std::fabs(std::sin(5.0f * t + P.phase));   // 환호 — 들썩인다
+    return P.base + p + V3(0, breath + cheer, 0);
+}
+
+void buildCrowd() {
+    crowd.clear();
+    const float XS[7] = {-6.0f, -4.3f, -2.7f, -1.0f, 0.8f, 2.5f, 4.2f};
+    const float SC[7] = {1.0f, 0.92f, 1.05f, 0.66f, 0.98f, 1.02f, 0.9f};   // 4번째는 아이
+    for (int i = 0; i < 7; i++) {
+        Person P;
+        P.scale = SC[i];
+        P.base = V3(XS[i] + rnd(-0.2f, 0.2f), CROWD_Y - (1 - SC[i]) * 0.9f, CROWD_Z + rnd(-0.15f, 0.15f));
+        P.phase = rnd(0, 2 * PI);
+        P.phone = (i == 1 || i == 3 || i == 5);
+        crowd.push_back(P);
+        for (auto& lp : buildPersonShape(P.phone)) {
+            Drone d;
+            d.role = R_CROWD;
+            d.pid = i;
+            d.part = lp.part;
+            d.off = lp.p;
+            d.led = lp.part == P_PHONE ? C_PHONE : C_CROWD;
+            // 하늘 위에서 한 사람씩 차례로 내려와 자리를 잡는다
+            d.start = P.base + V3(rnd(-1.2f, 1.2f), rnd(3.5f, 5.5f), rnd(-0.8f, 1.5f));
+            d.pos = d.start;
+            d.t0 = S2_T + 0.3f + i * 0.55f + rnd(0, 0.6f);
+            d.dur = 2.6f;
+            d.phase = rnd(0, 2 * PI);
+            drones.push_back(d);
+        }
+    }
+}
+
+// 씬 2 시작: 사라졌던 부캉이 드론을 새 자리에서 다시 회오리로 모이게 한다
+void rearmShark(float t0, float x0, float vanishT) {
+    headX = x0; swimV = 0;
+    vortexC = V3(x0 - SHARK_L * 0.45f, SHARK_Y, 0);
+    for (auto& d : drones) {
+        if (d.role != R_SHARK) continue;
+        d.start = d.pos;                               // 사라진 자리(높은 하늘)에서 출발
+        d.t0 = t0 + rnd(0, 1.0f);
+        d.dur = 2.0f;
+        d.tS = t0 + 3.0f + 1.8f * (d.off.x / SHARK_L) + rnd(0, 0.3f);
+        d.sDur = 2.4f;
+        d.captured = false;
+        d.tE = vanishT + 1.8f * (1 - d.off.x / SHARK_L) + rnd(0, 0.3f);
+        d.eDur = 2.8f;
+    }
+}
+
+// 부캉이가 형상을 갖추고 보이는 정도(경계 드론 · 관람객 반응 세기)
+float sharkVisible(float t) {
+    return smooth((t - 8.0f) / 2.5f) * (1 - smooth((t - VANISH_T - 0.5f) / 2.5f))
+         + smooth((t - (S2_APPEAR + 5.5f)) / 2.5f) * (1 - smooth((t - S2_VANISH - 0.5f) / 2.5f));
+}
 const int SCENE_COUNT = sizeof(SCENES) / sizeof(SCENES[0]);
 const int SCENE_TOTAL = 4;
 int curScene = -1;
@@ -363,7 +506,7 @@ void resetShow() {
         float h = rnd(0, 1.0f);
         int arm = idx++ % 3;
         d.phi0 = arm * 2 * PI / 3 + 3.6f * h + rnd(-0.12f, 0.12f);
-        d.ringY = VORTEX_C.y + 0.9f + 1.5f * h;
+        d.ringY = 0.9f + 1.5f * h;
         d.ringR = 0.8f + 1.3f * h + rnd(-0.06f, 0.06f);
         d.tS = 6.0f + 1.8f * (p.off.x / SHARK_L) + rnd(0, 0.3f);    // 머리부터 차례로 내려앉는다(10.5초까지)
         d.sDur = 2.4f;
@@ -372,13 +515,18 @@ void resetShow() {
         d.phase = rnd(0, 2 * PI);
         drones.push_back(d);
     }
+    vortexC = V3(HEAD_X0 - SHARK_L * 0.45f, SHARK_Y, 0);
+
+    // 관람객 드론(씬 2부터 내려온다)
+    buildCrowd();
 }
 
 // ───────────── 경계 드론 반응 ─────────────
 // 부캉이가 지나가면 ① 몸 가까운 드론이 밝아지고 커지며 상어 빛으로 물들고(근접 반응)
-//                  ② 꼬리 박자에 맞춰 부캉이 중심에서 앞뒤로 물결이 퍼진다(높이 출렁 + 밝기)
+//                  ② 꼬리 박자에 맞춰 부캉이 중심에서 앞뒤로 빛 물결이 퍼진다
+// 경계 드론 위치는 움직이지 않는다(빛만 반응)
 const Col C_REACT{0.70f, 0.88f, 1.00f};   // 부캉이 빛을 받은 색(청백색)
-struct LineReact { float prox, wave, lift; };
+struct LineReact { float prox, wave; };
 
 LineReact lineReaction(float x) {
     // 몸 구간(꼬리 headX − L ~ 머리 headX)까지의 x 거리
@@ -388,17 +536,29 @@ LineReact lineReaction(float x) {
     float r = std::fabs(x - (headX - SHARK_L * 0.5f));
     float strength = (0.25f + 0.75f * effort) * std::exp(-r / 4.5f);
     float w = std::sin(swimPhase - 1.4f * r);
-    return {prox, strength * std::max(0.0f, w), 0.24f * strength * w + 0.10f * prox};
+    return {prox, strength * std::max(0.0f, w)};
 }
 
 Col mixCol(Col a, Col b, float t) {
     return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t};
 }
 
-void updateDrones() {
+void updateCrowd(float dt) {
+    // 고개 돌림: 부캉이 몸 중심을 향하는 각도를 천천히 따라간다(부캉이가 안 보이면 정면)
+    float vis = sharkVisible(simTime);
+    float cx = headX - SHARK_L * 0.5f;
+    for (auto& P : crowd) {
+        float target = std::atan2(cx - P.base.x, P.base.z) * vis;
+        target = std::max(-1.0f, std::min(1.0f, target));
+        P.yaw += (target - P.yaw) * std::min(1.0f, 1.8f * dt);
+    }
+}
+
+void updateDrones(float dt) {
     updateSpine();
+    updateCrowd(dt);
     // 부캉이가 형상을 갖춘 뒤부터 반응하고, 회오리로 사라지면 반응도 잦아든다
-    float sharkOn = smooth((simTime - 8.0f) / 2.5f) * (1 - smooth((simTime - VANISH_T - 0.5f) / 2.5f));
+    float sharkOn = sharkVisible(simTime);
     for (auto& d : drones) {
         float u = (simTime - d.t0) / d.dur;
         float e = smooth(u);
@@ -407,12 +567,26 @@ void updateDrones() {
             // 경계 드론: 줄을 따라 천천히 흐르는 은은한 빛 물결 + 부캉이 반응
             float ready = sharkOn * smooth((simTime - d.t0 - d.dur) / 1.0f);   // 제자리에 선 뒤부터
             LineReact r = lineReaction(d.off.x);
-            V3 target = d.off + V3(0, r.lift * ready, 0);
-            d.pos = lerp(d.start, target, e);   // 선형 보간: 대기 위치 → (출렁이는) 제자리
+            d.pos = lerp(d.start, d.off, e);   // 선형 보간: 대기 위치 → 제자리(이후 고정)
             float ripple = 0.62f + 0.13f * std::sin(1.2f * simTime - 0.55f * d.off.x);
             d.bright = on * std::min(1.0f, ripple + ready * (0.35f * r.prox + 0.35f * r.wave));
             d.size = 1 + ready * (0.45f * r.prox + 0.25f * r.wave);
             d.led = mixCol(C_LINE, C_REACT, ready * 0.85f * r.prox);
+        } else if (d.role == R_CROWD) {
+            // 관람객: 하늘 → 자기 자리로 선형 보간(자리는 고개 돌림 · 숨쉬기로 조금씩 움직인다)
+            const Person& P = crowd[d.pid];
+            d.pos = lerp(d.start, personPoint(P, d.off, d.part, simTime), e);
+            if (d.part == P_PHONE) {
+                // 휴대폰: 들어 올린 동안만 켜지고, 가끔 사진 찍듯 번쩍인다
+                float raise = smooth((simTime - S2_CHEER - 0.3f) / 0.6f) * (1 - smooth((simTime - S2_CHEER - 5.0f) / 1.0f));
+                float flash = std::pow(std::max(0.0f, std::sin(2.3f * simTime + d.phase)), 40.0f);
+                d.bright = raise * (0.55f + 0.45f * flash);
+                d.size = 0.8f + 1.4f * flash * raise;
+            } else {
+                // 머리는 또렷하게, 몸은 허리로 갈수록 흐려져 상반신 실루엣이 된다
+                d.bright = on * (d.part == P_HEAD ? 0.50f : 0.38f * (1 - 0.65f * clamp01(-d.off.y / 0.93f)));   // 부캉이가 돋보이게 은은하게
+                d.size = 0.7f;
+            }
         } else {
             d.pos = sharkDronePos(d, sharkPoint(d.off));   // 회오리 → 나선 하강 → (움직이는) 형상 자리
             // 힘을 낼수록 몸 전체가 밝아진다(돌진 때 가장 밝게)
@@ -424,12 +598,17 @@ void updateDrones() {
     }
 }
 
+void sceneCamera(int sc);   // 씬별 카메라(아래 카메라 절)
+void updateCamTransition();
+
 void processScenes() {
     int sc = 0;
     for (int i = 0; i < SCENE_COUNT; i++)
         if (simTime >= SCENES[i].t) sc = i;
     if (sc != curScene) {
+        if (sc == 1 && curScene == 0) rearmShark(S2_APPEAR, S2_X0, S2_VANISH);
         curScene = sc;
+        sceneCamera(sc);
         std::printf("[%5.1f초] %s\n", simTime, SCENES[sc].name);
     }
 }
@@ -438,7 +617,8 @@ void step(float dt) {
     simTime += dt;
     integrateSwim(simTime, dt);
     processScenes();
-    updateDrones();
+    updateDrones(dt);
+    updateCamTransition();
 }
 
 void seek(float t) {
@@ -452,6 +632,36 @@ V3 camCenter(-5, -0.2f, 0);
 int lastX = 0, lastY = 0;
 bool dragging = false;
 int winW = 1280, winH = 720;
+
+// 씬별 카메라: 씬이 바뀌면 회전 · 기울기 · 거리 · 중심 높이를 2.5초 동안 부드럽게 옮긴다(시점 변환 보간)
+struct CamPose { float yaw, pitch, dist, cy, cz; };
+const CamPose SCENE_CAM[] = {
+    {0.45f, 0.62f, 8.5f, -0.2f, 0.0f},   // 씬 1: 비스듬히 내려다보기
+    {0.20f, 0.70f, 9.5f, 0.0f, 1.2f},    // 씬 2: 관람객 어깨 너머로 수로를 내려다보기
+    {0.45f, 0.62f, 8.5f, -0.2f, 0.0f},   // 씬 3: (준비 중)
+};
+CamPose camFrom, camTo;
+float camT0 = -100;
+bool camLocked = false;   // --cam 으로 시점을 지정하면 씬 카메라를 쓰지 않는다
+
+void sceneCamera(int sc) {
+    if (camLocked) return;
+    camFrom = {camYaw, camPitch, camDist, camCenter.y, camCenter.z};
+    camTo = SCENE_CAM[std::min(sc, (int)(sizeof(SCENE_CAM) / sizeof(SCENE_CAM[0])) - 1)];
+    camT0 = simTime;
+    if (sc == 0) { camFrom = camTo; }   // 처음 · 되감기는 바로 그 자리에서
+}
+
+void updateCamTransition() {
+    float u = (simTime - camT0) / 2.5f;
+    if (camLocked || u < 0 || u > 1.0001f) return;
+    float e = smooth(u);
+    camYaw = camFrom.yaw + (camTo.yaw - camFrom.yaw) * e;
+    camPitch = camFrom.pitch + (camTo.pitch - camFrom.pitch) * e;
+    camDist = camFrom.dist + (camTo.dist - camFrom.dist) * e;
+    camCenter.y = camFrom.cy + (camTo.cy - camFrom.cy) * e;
+    camCenter.z = camFrom.cz + (camTo.cz - camFrom.cz) * e;
+}
 
 // ───────────── 퐁 반사 셰이더 ─────────────
 const char* VS = R"(
@@ -787,6 +997,7 @@ int main(int argc, char** argv) {
             while (i + 1 < argc && argv[i + 1][0] != '-') shotTimes.push_back((float)std::atof(argv[++i]));
         else if (a == "--cam" && i + 3 < argc) {
             camYaw = (float)std::atof(argv[++i]); camPitch = (float)std::atof(argv[++i]); camDist = (float)std::atof(argv[++i]);
+            camLocked = true;
         }
     }
     glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGBA | GLUT_DEPTH | GLUT_MULTISAMPLE);
@@ -807,9 +1018,9 @@ int main(int argc, char** argv) {
     }
 
     resetShow();
-    int nLine = 0, nShark = 0;
-    for (auto& d : drones) (d.role == R_LINE ? nLine : nShark)++;
-    std::printf("드론 군집 — 부캉이의 바다 귀환 (수로 경계 %d대 · 부캉이 %d대)\n", nLine, nShark);
+    int nLine = 0, nShark = 0, nCrowd = 0;
+    for (auto& d : drones) (d.role == R_LINE ? nLine : d.role == R_SHARK ? nShark : nCrowd)++;
+    std::printf("드론 군집 — 부캉이의 바다 귀환 (수로 경계 %d대 · 부캉이 %d대 · 관람객 %d대)\n", nLine, nShark, nCrowd);
     std::printf("조작: 마우스 끌기·방향키 = 카메라 회전 | 휠 = 확대·축소 | 스페이스 = 일시정지 | F = 따라가기\n");
     std::printf("      +/- = 재생 속도 | [ ] = 유영 진폭 | 1~%d = 씬 이동 | R = 처음부터 | ESC = 종료\n\n", SCENE_COUNT);
 
