@@ -101,12 +101,12 @@ const float S2_T = 30.0f;          // 씬 2 시작
 const float S2_APPEAR = 31.0f;     // 씬 2: 부캉이가 회오리로 다시 모이기 시작
 const float S2_GO = 40.5f;         // 씬 2: 전진 시작
 const float S2_VANISH = 55.0f;     // 씬 2: 사라지는 회오리 시작
-const float S2_CHEER = 47.0f;      // 씬 2: 관람객 환호(휴대폰 불빛) 시작
-const float S2_CHEER_END = 54.3f;  // 씬 2: 환호 끝(부캉이가 사라지기 직전)
+const float S2_CHEER = 38.0f;      // 씬 2: 관람객 환호 시작(부캉이와 함께 모습을 갖추자마자)
+const float S2_CROWD_DUR = 6.4f;   // 씬 2: 관람객이 모이는 시간(부캉이 회오리와 같은 때)
 const float S2_BREACH = 50.6f;     // 씬 2: 부캉이가 관람객 앞에서 물 위로 뛰어오름(화답)
 const float BREACH_D = 2.0f;       // 뛰어오르기 길이(초)
 const float BREACH_H = 2.6f;       // 뛰어오르는 높이
-const float S2_STICK = 48.3f;      // 씬 2: 휴대폰 불빛이 응원봉처럼 부캉이 색으로 맞춰짐
+const float S2_STICK = 39.3f;      // 씬 2: 휴대폰 불빛이 응원봉처럼 부캉이 색으로 맞춰짐
 const float S2_X0 = -7.0f;         // 씬 2: 부캉이가 다시 나타나는 자리(머리 x)
 const float S3_T = 60.0f;          // 씬 3 시작
 const float S3_APPEAR = 61.0f;     // 씬 3: 부캉이가 회오리로 다시 모이기 시작
@@ -385,6 +385,7 @@ struct Person {
     float scale;       // 키 배율(아이는 작게)
     float yaw = 0;     // 고개 돌림(부캉이를 따라봄)
     float phase;       // 숨쉬기 · 들썩임 위상
+    float leaveT;      // 하늘로 떠나는 시각(씬 3) — 그때까지 응원한다
     bool phone;        // 휴대폰을 드는 사람
 };
 std::vector<Person> crowd;
@@ -423,15 +424,15 @@ std::vector<LocalPt> buildPersonShape(bool phone) {
 }
 
 // 환호 세기: 47초부터 신나고(0.6), 부캉이가 뛰어오르면 최고조(1)
-float cheerLevel(float t) {
-    float on = smooth((t - S2_CHEER) / 0.8f) * (1 - smooth((t - S2_CHEER_END) / 1.0f));
+float cheerLevel(const Person& P, float t) {
+    float on = smooth((t - S2_CHEER) / 0.8f) * (1 - smooth((t - P.leaveT - 1.5f) / 1.0f));
     float boost = smooth((t - S2_BREACH - 0.5f) / 0.4f) * (1 - smooth((t - S2_BREACH - 3.2f) / 1.0f));
     return on * (0.6f + 0.4f * boost);
 }
 
 // 팔 들기(만세): 사람마다 조금씩 늦게
 float armUp(const Person& P, float t) {
-    return smooth((t - S2_CHEER - 0.06f * P.phase) / 0.5f) * (1 - smooth((t - S2_CHEER_END - 0.2f) / 0.8f));
+    return smooth((t - S2_CHEER - 0.06f * P.phase) / 0.5f) * (1 - smooth((t - P.leaveT - 1.5f) / 1.0f));
 }
 
 // 팔 위 점(국소): 어깨 S → 손. 내리면 난간 위 손, 들면 머리 위로 뻗어 좌우로 흔든다
@@ -450,7 +451,7 @@ V3 personPoint(const Person& P, V3 p, Part part, float t, float k = 0) {
     if (part == P_ARM) p = armPoint(P, p.x, k, t);
     if (part == P_PHONE) p = armPoint(P, 1, 1, t) + V3(0, 0.07f, 0);   // 휴대폰: 오른손에 쥐고 같이 흔든다
     // 점프: 통통 뛰어오르고, 착지할 때 살짝 눌린다(스쿼시)
-    float c = cheerLevel(t);
+    float c = cheerLevel(P, t);
     float h = std::fabs(std::sin(2 * PI * 0.85f * t + P.phase));
     float jump = c * (0.10f + 0.30f * clamp01((c - 0.6f) / 0.4f)) * h;
     float squash = c * 0.12f * std::pow(1 - h, 4.0f);
@@ -476,6 +477,7 @@ void buildCrowd() {
         P.scale = SC[i];
         P.base = V3(XS[i] + rnd(-0.2f, 0.2f), CROWD_Y - (1 - SC[i]) * 0.9f, CROWD_Z + rnd(-0.15f, 0.15f));
         P.phase = rnd(0, 2 * PI);
+        P.leaveT = S3_T + 0.3f + 0.35f * i;
         P.phone = (i != 3);   // 아이 빼고 모두 휴대폰(응원봉)
         crowd.push_back(P);
         for (auto& lp : buildPersonShape(P.phone)) {
@@ -489,8 +491,8 @@ void buildCrowd() {
             // 하늘 위에서 한 사람씩 차례로 내려와 자리를 잡는다
             d.start = P.base + V3(rnd(-1.2f, 1.2f), rnd(3.5f, 5.5f), rnd(-0.8f, 1.5f));
             d.pos = d.start;
-            d.t0 = S2_T + 0.3f + i * 0.55f + rnd(0, 0.6f);
-            d.dur = 2.6f;
+            d.t0 = S2_APPEAR + i * 0.12f + rnd(0, 0.4f);   // 부캉이 회오리와 동시에
+            d.dur = S2_CROWD_DUR;
             d.phase = rnd(0, 2 * PI);
             drones.push_back(d);
         }
@@ -868,7 +870,7 @@ void updateDrones(float dt) {
             const Person& P = crowd[d.pid];
             d.pos = lerp(d.start, personPoint(P, d.off, d.part, simTime, d.ringR), e);
             // 씬 3: 한 사람씩 하늘로 떠나며 꺼진다(자리 → 하늘로 선형 보간)
-            float leave = smooth((simTime - (S3_T + 0.3f + 0.35f * d.pid)) / 2.5f);
+            float leave = smooth((simTime - P.leaveT) / 2.5f);
             if (leave > 0) d.pos = lerp(d.pos, d.pos + V3(0, 4.5f, 1.0f), leave);
             if (d.part == P_PHONE) {
                 // 휴대폰: 들어 올린 동안 켜진다. 처음엔 사진 찍듯 흰빛으로 번쩍이다가
