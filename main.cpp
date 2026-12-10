@@ -106,7 +106,7 @@ const float S2_CROWD_DUR = 6.4f;   // 씬 2: 관람객이 모이는 시간(부�
 const float S2_BREACH = 50.6f;     // 씬 2: 부캉이가 관람객 앞에서 물 위로 뛰어오름(화답)
 const float BREACH_D = 2.0f;       // 뛰어오르기 길이(초)
 const float BREACH_H = 2.6f;       // 뛰어오르는 높이
-const float S2_STICK = 39.3f;      // 씬 2: 휴대폰 불빛이 응원봉처럼 부캉이 색으로 맞춰짐
+const float S2_STICK = 37.2f;      // 씬 2: 휴대폰 불빛이 응원봉처럼 부캉이 색으로 맞춰짐
 const float S2_X0 = -7.0f;         // 씬 2: 부캉이가 다시 나타나는 자리(머리 x)
 const float S3_T = 60.0f;          // 씬 3 시작
 const float S3_APPEAR = 61.0f;     // 씬 3: 부캉이가 회오리로 다시 모이기 시작
@@ -386,7 +386,8 @@ struct Person {
     float yaw = 0;     // 고개 돌림(부캉이를 따라봄)
     float phase;       // 숨쉬기 · 들썩임 위상
     float leaveT;      // 하늘로 떠나는 시각(씬 3) — 그때까지 응원한다
-    bool phone;        // 휴대폰을 드는 사람
+    bool phone;        // 응원봉을 드는 사람
+    bool across = false;  // 수로 건너편(카메라 반대쪽)에 선 사람 — 국소 좌표를 y 축으로 180° 돌려 세운다
 };
 std::vector<Person> crowd;
 
@@ -419,7 +420,8 @@ std::vector<LocalPt> buildPersonShape(bool phone) {
     // 팔: 어깨에서 난간 위 손까지(난간에 팔을 걸친 자세). 환호하면 어깨를 축으로 번쩍 든다(계층: 사람 → 팔)
     for (int side = -1; side <= 1; side += 2)
         for (int i = 1; i <= 8; i++) pts.push_back({V3((float)side, 0, 0), P_ARM, i / 8.0f});
-    if (phone) pts.push_back({V3(1, 0, 0), P_PHONE, 1.0f});   // 오른손 휴대폰(평소엔 꺼짐)
+    if (phone)   // 오른손 응원봉: 손잡이(0) → 끝(1) 막대
+        for (int i = 0; i < 7; i++) pts.push_back({V3(1, 0, 0), P_PHONE, i / 6.0f});
     return pts;
 }
 
@@ -449,7 +451,11 @@ V3 armPoint(const Person& P, float side, float k, float t) {
 // 사람 국소 좌표 → 월드: 머리는 목 기준으로 숙이고(pitch) 고개를 돌린다(yaw), 몸은 고개의 30 %만 돈다
 V3 personPoint(const Person& P, V3 p, Part part, float t, float k = 0) {
     if (part == P_ARM) p = armPoint(P, p.x, k, t);
-    if (part == P_PHONE) p = armPoint(P, 1, 1, t) + V3(0, 0.07f, 0);   // 휴대폰: 오른손에 쥐고 같이 흔든다
+    if (part == P_PHONE) {   // 응원봉: 오른손에 쥐고 팔뚝 방향으로 곧게 뻗어 같이 흔든다
+        V3 H = armPoint(P, 1, 1, t);
+        V3 dir = norm(H - armPoint(P, 1, 0.6f, t));
+        p = H + dir * (0.02f + 0.40f * k);
+    }
     // 점프: 통통 뛰어오르고, 착지할 때 살짝 눌린다(스쿼시)
     float c = cheerLevel(P, t);
     float h = std::fabs(std::sin(2 * PI * 0.85f * t + P.phase));
@@ -464,21 +470,27 @@ V3 personPoint(const Person& P, V3 p, Part part, float t, float k = 0) {
         p = rotY(q, -(P.yaw - yawBody)) + V3(0, 0.07f, 0);
     }
     p = rotY(p, -yawBody) * P.scale;
+    if (P.across) p = V3(-p.x, p.y, -p.z);   // 건너편: 수로(+z 쪽)를 바라보게 180° 회전
     float breath = 0.015f * std::sin(1.4f * t + P.phase);
     return P.base + p + V3(0, breath + jump * P.scale, 0);
 }
 
 void buildCrowd() {
     crowd.clear();
-    const float XS[7] = {-6.0f, -4.3f, -2.7f, -1.0f, 0.8f, 2.5f, 4.2f};
-    const float SC[7] = {1.0f, 0.92f, 1.05f, 0.66f, 0.98f, 1.02f, 0.9f};   // 4번째는 아이
-    for (int i = 0; i < 7; i++) {
+    // 수로 양쪽에 7명씩 14명: 0 ~ 6 카메라 쪽(뒷모습), 7 ~ 13 건너편(앞모습)
+    const float XS[14] = {-6.0f, -4.3f, -2.7f, -1.0f, 0.8f, 2.5f, 4.2f,
+                          -5.2f, -3.5f, -1.8f, -0.1f, 1.7f, 3.4f, 5.1f};
+    const float SC[14] = {1.0f, 0.92f, 1.05f, 0.66f, 0.98f, 1.02f, 0.9f,
+                          0.95f, 1.03f, 0.64f, 0.97f, 0.9f, 1.04f, 0.68f};   // 0.7 아래는 아이
+    for (int i = 0; i < 14; i++) {
         Person P;
         P.scale = SC[i];
-        P.base = V3(XS[i] + rnd(-0.2f, 0.2f), CROWD_Y - (1 - SC[i]) * 0.9f, CROWD_Z + rnd(-0.15f, 0.15f));
+        P.across = i >= 7;
+        float z = CROWD_Z + rnd(-0.15f, 0.15f);
+        P.base = V3(XS[i] + rnd(-0.2f, 0.2f), CROWD_Y - (1 - SC[i]) * 0.9f, P.across ? -z : z);
         P.phase = rnd(0, 2 * PI);
-        P.leaveT = S3_T + 0.3f + 0.35f * i;
-        P.phone = (i != 3);   // 아이 빼고 모두 휴대폰(응원봉)
+        P.leaveT = S3_T + 0.3f + 0.35f * (i % 7) + (P.across ? 0.17f : 0);
+        P.phone = SC[i] > 0.7f;   // 아이 빼고 모두 응원봉
         crowd.push_back(P);
         for (auto& lp : buildPersonShape(P.phone)) {
             Drone d;
@@ -489,9 +501,9 @@ void buildCrowd() {
             d.ringR = lp.k;   // 팔 위 위치
             d.led = lp.part == P_PHONE ? C_PHONE : C_CROWD;
             // 하늘 위에서 한 사람씩 차례로 내려와 자리를 잡는다
-            d.start = P.base + V3(rnd(-1.2f, 1.2f), rnd(3.5f, 5.5f), rnd(-0.8f, 1.5f));
+            d.start = P.base + V3(rnd(-1.2f, 1.2f), rnd(3.5f, 5.5f), (P.across ? -1 : 1) * rnd(-0.8f, 1.5f));
             d.pos = d.start;
-            d.t0 = S2_APPEAR + i * 0.12f + rnd(0, 0.4f);   // 부캉이 회오리와 동시에
+            d.t0 = S2_APPEAR + (i % 7) * 0.12f + rnd(0, 0.4f);   // 부캉이 회오리와 동시에
             d.dur = S2_CROWD_DUR;
             d.phase = rnd(0, 2 * PI);
             drones.push_back(d);
@@ -821,7 +833,8 @@ void updateCrowd(float dt) {
     float vis = sharkVisible(simTime);
     float cx = headX - SHARK_L * 0.5f;
     for (auto& P : crowd) {
-        float target = std::atan2(cx - P.base.x, P.base.z) * vis;
+        float sx = P.across ? -1.0f : 1.0f;   // 건너편 사람은 국소 x 가 월드 −x
+        float target = std::atan2(sx * (cx - P.base.x), std::fabs(P.base.z)) * vis;
         target = std::max(-1.0f, std::min(1.0f, target));
         P.yaw += (target - P.yaw) * std::min(1.0f, 1.8f * dt);
     }
@@ -871,7 +884,7 @@ void updateDrones(float dt) {
             d.pos = lerp(d.start, personPoint(P, d.off, d.part, simTime, d.ringR), e);
             // 씬 3: 한 사람씩 하늘로 떠나며 꺼진다(자리 → 하늘로 선형 보간)
             float leave = smooth((simTime - P.leaveT) / 2.5f);
-            if (leave > 0) d.pos = lerp(d.pos, d.pos + V3(0, 4.5f, 1.0f), leave);
+            if (leave > 0) d.pos = lerp(d.pos, d.pos + V3(0, 4.5f, P.across ? -1.0f : 1.0f), leave);
             if (d.part == P_PHONE) {
                 // 휴대폰: 들어 올린 동안 켜진다. 처음엔 사진 찍듯 흰빛으로 번쩍이다가
                 // 응원봉처럼 모두 부캉이 색(파랑)으로 바뀌어 같은 박자로 깜빡인다(왼쪽 → 오른쪽으로 살짝 늦게)
@@ -882,7 +895,8 @@ void updateDrones(float dt) {
                 float burst = std::exp(-std::pow((simTime - (S2_BREACH + BREACH_D * 0.5f)) / 0.25f, 2.0f));   // 뛰어오른 순간 다 같이 찰칵
                 d.led = mixCol(mixCol(C_PHONE, C_STICK, stick), C_PHONE, burst);
                 d.bright = raise * std::min(1.0f, (1 - stick) * (0.55f + 0.45f * flash) + stick * (0.55f + 0.45f * beat) + burst);
-                d.size = 0.8f + raise * ((1 - stick) * 1.4f * flash + stick * (1.2f + 1.6f * beat) + 1.6f * burst);
+                d.size = 0.6f + raise * ((1 - stick) * 0.8f * flash + stick * (0.25f + 0.45f * beat) + 0.35f * burst);
+                d.bright *= 0.75f + 0.25f * d.ringR;   // 손잡이 쪽은 살짝 어둡게
             } else {
                 // 머리는 또렷하게, 몸은 허리로 갈수록 흐려져 상반신 실루엣이 된다
                 d.bright = on * (d.part == P_HEAD ? 0.50f : 0.38f * (1 - 0.65f * clamp01(-d.off.y / 0.93f)));   // 부캉이가 돋보이게 은은하게
@@ -943,7 +957,7 @@ int winW = 1280, winH = 720;
 struct CamPose { float yaw, pitch, dist, cy, cz; };
 const CamPose SCENE_CAM[] = {
     {0.45f, 0.62f, 8.5f, -0.2f, 0.0f},   // 씬 1: 비스듬히 내려다보기
-    {0.20f, 0.70f, 9.5f, 0.0f, 1.2f},    // 씬 2: 관람객 어깨 너머로 수로를 내려다보기
+    {0.20f, 0.62f, 11.0f, 0.0f, 0.4f},    // 씬 2: 관람객 어깨 너머로 수로를 내려다보기
     {-0.80f, 0.55f, 8.5f, -0.2f, 0.0f},  // 씬 3: 부캉이 비스듬히 뒤에서 출구 쪽을 바라보는 추적 시점
     {-0.80f, 0.55f, 8.5f, -0.2f, 0.0f},  // 씬 4: 씬 3 과 같은 시점으로 계속 따라간다
 };
