@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <map>
 #include <string>
 #include <vector>
 using namespace std;
@@ -1168,6 +1169,65 @@ void drawFloor() {
 // ───────────── 렌더링 ─────────────
 std::vector<V3> bgStars, seaSnow;   // 밤하늘 별 · 바다 부유물
 
+// 한글 글자: Windows 글꼴(맑은 고딕)의 글자를 처음 쓸 때 디스플레이 리스트로 만들어 두고 다시 쓴다
+HFONT hudFont = nullptr;
+std::map<wchar_t, GLuint> glyphList;
+bool showHelp = true;
+
+HDC hudDC() {
+    HDC dc = wglGetCurrentDC();
+    if (!hudFont)
+        hudFont = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, HANGUL_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Malgun Gothic");
+    SelectObject(dc, hudFont);
+    return dc;
+}
+
+int textWidthW(const wchar_t* s) {
+    SIZE sz{};
+    GetTextExtentPoint32W(hudDC(), s, (int)wcslen(s), &sz);
+    return sz.cx;
+}
+
+void drawTextW(const wchar_t* s, int x, int y) {
+    HDC dc = hudDC();
+    glRasterPos2i(x, y);
+    for (; *s; s++) {
+        auto it = glyphList.find(*s);
+        if (it == glyphList.end()) {
+            GLuint l = glGenLists(1);
+            wglUseFontBitmapsW(dc, *s, 1, l);
+            it = glyphList.emplace(*s, l).first;
+        }
+        glCallList(it->second);
+    }
+}
+
+// 우측 상단 조작 설명(H 로 숨기기 · 보이기)
+void drawHelp() {
+    static const wchar_t* L[] = {
+        L"Space  일시정지 / 재생",
+        L"1 ~ 4  씬 이동",
+        L"R  처음부터",
+        L"+ / −  재생 속도",
+        L"[ / ]  꼬리 진폭",
+        L"F  부캉이 따라가기",
+        L"드래그 · 방향키  시점 회전",
+        L"휠  확대 · 축소",
+        L"H  설명 숨기기   Esc  종료",
+    };
+    const int N = sizeof(L) / sizeof(L[0]), LH = 21, PAD = 10;
+    int w = 0;
+    for (int i = 0; i < N; i++) w = max(w, textWidthW(L[i]));
+    w = w * 11 / 10 + 6;   // 글꼴 비트맵 간격이 잰 폭보다 조금 넓다
+    int x0 = winW - w - 2 * PAD - 14, y1 = winH - 12, y0 = y1 - N * LH - PAD;
+    glColor4f(0.02f, 0.03f, 0.06f, 0.55f);   // 반투명 바탕
+    glBegin(GL_QUADS);
+    glVertex2i(x0, y0); glVertex2i(winW - 14, y0); glVertex2i(winW - 14, y1); glVertex2i(x0, y1);
+    glEnd();
+    glColor4f(0.85f, 0.9f, 1.0f, 0.95f);
+    for (int i = 0; i < N; i++) drawTextW(L[i], x0 + PAD, y1 - PAD - 12 - i * LH);
+}
+
 void drawHud() {
     glUseProgram(0);
     glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity();
@@ -1182,6 +1242,7 @@ void drawHud() {
                   follow ? "   [F]" : "", paused ? "   ||" : "");
     glRasterPos2i(14, winH - 24);
     glutBitmapString(GLUT_BITMAP_HELVETICA_18, (const unsigned char*)buf);
+    if (showHelp) drawHelp();
     glPopMatrix();
     glMatrixMode(GL_PROJECTION); glPopMatrix();
     glMatrixMode(GL_MODELVIEW);
@@ -1315,6 +1376,7 @@ void keyboard(unsigned char k, int, int) {
     case ' ': paused = !paused; break;
     case 'r': case 'R': resetShow(); break;
     case 'f': case 'F': follow = !follow; break;
+    case 'h': case 'H': showHelp = !showHelp; break;
     case '+': case '=': speed = min(speed * 2, 8.0f); break;
     case '-': case '_': speed = max(speed / 2, 0.25f); break;
     case '[': waveA = max(waveA - 0.05f, 0.0f); break;   // 진폭 줄이기(비교 시연용)
