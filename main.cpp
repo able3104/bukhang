@@ -242,59 +242,8 @@ V3 spineP[SPINE_N + 1], spineT[SPINE_N + 1];   // 척추 위치 · 꼬리 방향
 const float HEAD_X0 = -6.5f;   // 형상을 갖추는 자리(머리 x)
 float headX = HEAD_X0;
 
-// ───────────── 씬 4 자유 유영 (머리 경로 · 척추가 경로를 따라감) ─────────────
-// 머리는 산호초 사이 경유점을 차례로 향해 방향을 튼다(회전 속도 제한 = 부드러운 곡선).
-// 척추는 머리가 지나온 자취(trail)를 따라 놓이고, 그 위에 옆 파동을 더한다 → 몸이 길을 따라 휜다.
-V3 headP(HEAD_X0, SHARK_Y, 0);
-float headYaw = 0;               // 진행 방향(수평, x 축에서 z 쪽으로)
-std::vector<V3> trail;           // 머리 자취(오래된 것 → 최근)
-int wpIdx = 0;
-const V3 WAYPOINTS[] = {
-    {25.0f, -0.45f, 0.5f}, {27.5f, -0.25f, 4.5f}, {21.0f, -0.90f, 5.5f}, {16.0f, -0.40f, 2.0f},
-    {17.5f, -0.75f, -3.5f}, {23.5f, -0.30f, -5.0f}, {27.5f, -0.60f, -1.5f},
-};
-const int WP_N = sizeof(WAYPOINTS) / sizeof(WAYPOINTS[0]);
-
-void freeSwim(float dt) {
-    if (trail.empty()) {          // 씬 4 첫 프레임: 지금까지의 곧은 몸을 자취로 깔아 둔다
-        for (int i = 60; i >= 0; i--) trail.push_back(headP - V3(i * 0.1f, 0, 0));
-        wpIdx = 0;
-    }
-    V3 wp = WAYPOINTS[wpIdx];
-    V3 to = wp - headP;
-    if (std::sqrt(to.x * to.x + to.z * to.z) < 1.6f) { wpIdx = (wpIdx + 1) % WP_N; wp = WAYPOINTS[wpIdx]; to = wp - headP; }
-    float want = std::atan2(to.z, to.x);
-    float diff = std::remainder(want - headYaw, 2 * PI);
-    float maxTurn = (0.45f + 0.45f * effort) * dt;          // 힘을 낼수록 빠르게 돈다
-    headYaw += std::max(-maxTurn, std::min(maxTurn, diff));
-    headP.x += std::cos(headYaw) * swimV * dt;
-    headP.z += std::sin(headYaw) * swimV * dt;
-    headP.y += std::max(-0.3f * dt, std::min(0.3f * dt, wp.y - headP.y));   // 오르내림
-    headX = headP.x;
-    if (len(headP - trail.back()) > 0.03f) trail.push_back(headP);
-    if (trail.size() > 400) trail.erase(trail.begin());
-}
-
-// 자취에서 머리로부터 거리 s 만큼 뒤의 점과 꼬리 방향
-void trailAt(float s, V3& P, V3& T) {
-    float acc = 0;
-    V3 a = headP;
-    for (int i = (int)trail.size() - 1; i >= 0; i--) {
-        V3 b = trail[i];
-        float l = len(a - b);
-        if (l > 1e-5f && acc + l >= s) {
-            float w = (s - acc) / l;
-            P = lerp(a, b, w); T = norm(b - a);
-            return;
-        }
-        acc += l; a = b;
-    }
-    P = a; T = V3(-std::cos(headYaw), 0, -std::sin(headYaw));
-}
-
 void resetSwim() {
     swimPhase = 0; swimV = 0; effort = 0; headX = HEAD_X0;
-    headP = V3(HEAD_X0, SHARK_Y, 0); headYaw = 0; trail.clear(); wpIdx = 0;
     curA = waveA * 0.35f;
 }
 
@@ -310,13 +259,7 @@ void integrateSwim(float t, float dt) {
     // 전진 속도: 힘을 내면 빠르게 붙고(2.0), 힘을 빼면 천천히 줄어든다(0.6) → 돌진 뒤 미끄러짐
     float targetV = canMove(t) ? 0.08f + 0.95f * effort : 0.0f;
     swimV += (targetV - swimV) * std::min(1.0f, (targetV > swimV ? 2.0f : 0.6f) * dt);
-    if (t < S4_T) {
-        headX += swimV * dt;
-        headP = V3(headX, SHARK_Y, 0);
-        headYaw = 0;
-    } else {
-        freeSwim(dt);
-    }
+    headX += swimV * dt;   // 씬 4 도 +x 쪽으로 곧게
 }
 
 void updateSpine() {
@@ -337,17 +280,7 @@ void updateSpine() {
     for (int i = 0; i <= SPINE_N; i++) mean += z[i];
     mean /= SPINE_N + 1;
     float bob = 0.12f * std::sin(swimPhase * 0.5f);   // 꼬리 박자의 절반으로 위아래로 출렁인다
-    if (simTime < S4_T || trail.empty()) {
-        for (int i = 0; i <= SPINE_N; i++) spineP[i] = V3(headX + x[i], SHARK_Y + bob, z[i] - mean);
-    } else {
-        // 씬 4: 척추 기준선 = 머리 자취, 옆 파동은 자취에 수직인 수평 방향으로
-        for (int i = 0; i <= SPINE_N; i++) {
-            V3 P, T;
-            trailAt(-x[i], P, T);
-            V3 side(T.z, 0, -T.x);
-            spineP[i] = P + side * (z[i] - mean) + V3(0, bob, 0);
-        }
-    }
+    for (int i = 0; i <= SPINE_N; i++) spineP[i] = V3(headX + x[i], SHARK_Y + bob, z[i] - mean);
     for (int i = 0; i <= SPINE_N; i++) {
         int a = max(0, i - 1), b = min(SPINE_N, i + 1);
         spineT[i] = norm(spineP[b] - spineP[a]);
@@ -577,9 +510,9 @@ void coralBranch(std::vector<V3>& pts, V3 p, V3 dir, float l, int depth) {
 void buildSea() {
     strands.clear(); schools.clear();
     // ① 해초: 수로 바닥 가장자리 · 바깥, 출구 너머 바다까지
-    for (int i = 0; i < 80; i++) {
+    for (int i = 0; i < 170; i++) {
         Strand s;
-        float x = rnd(SEA_X0 + 0.3f, SEA_X0 + 17);
+        float x = rnd(SEA_X0 + 0.3f, SEA_X0 + 37);
         float side = rnd(0, 1) < 0.5f ? -1.0f : 1.0f;
         float z = side * rnd(0.5f, 6.5f);
         bool inside = std::fabs(z) < 1.3f;   // 부캉이가 지나갈 길
@@ -595,8 +528,8 @@ void buildSea() {
     }
     // ② 산호초: 출구 너머 바다(부캉이 길 |z| < 1.3 은 비운다) + 출구 앞 수로 바깥에 몇 개
     const Col CC[4] = {{1.0f, 0.42f, 0.62f}, {1.0f, 0.62f, 0.30f}, {0.78f, 0.46f, 1.0f}, {1.0f, 0.85f, 0.45f}};
-    for (int i = 0; i < 18; i++) {
-        float x = rnd(SEA_X0 + 0.8f, SEA_X0 + 16);
+    for (int i = 0; i < 40; i++) {
+        float x = rnd(SEA_X0 + 0.8f, SEA_X0 + 37);
         float side = rnd(0, 1) < 0.5f ? -1.0f : 1.0f;
         float z = side * rnd(1.4f, 6.5f);
         V3 base(x, BED_Y, z);
@@ -626,8 +559,8 @@ void buildSea() {
         }
     }
     // ④ 물방울: 바닥에서 떠올라 위로 사라지고 다시 반복
-    for (int i = 0; i < 50; i++) {
-        V3 root(rnd(SEA_X0 + 0.5f, SEA_X0 + 16), BED_Y, rnd(-5, 5));
+    for (int i = 0; i < 100; i++) {
+        V3 root(rnd(SEA_X0 + 0.5f, SEA_X0 + 37), BED_Y, rnd(-5, 5));
         addSeaDrone(R_BUBBLE, root, root, C_BUBBLE, i, rnd(0.3f, 0.6f), rnd(0, 2.0f));
     }
 }
@@ -965,7 +898,7 @@ const CamPose SCENE_CAM[] = {
     {0.45f, 0.62f, 8.5f, -0.2f, 0.0f},   // 씬 1: 비스듬히 내려다보기
     {0.20f, 0.70f, 9.5f, 0.0f, 1.2f},    // 씬 2: 관람객 어깨 너머로 수로를 내려다보기
     {-0.80f, 0.55f, 8.5f, -0.2f, 0.0f},  // 씬 3: 부캉이 비스듬히 뒤에서 출구 쪽을 바라보는 추적 시점
-    {0.55f, 0.62f, 12.0f, -0.4f, 0.0f},  // 씬 4: 넓은 바다를 높이서 비스듬히(부캉이를 x · z 로 따라감)
+    {-0.80f, 0.55f, 8.5f, -0.2f, 0.0f},  // 씬 4: 씬 3 과 같은 시점으로 계속 따라간다
 };
 CamPose camFrom, camTo;
 float camT0 = -100;
@@ -1279,13 +1212,8 @@ void saveBmp(const char* path) {
     }
 }
 
-// 카메라가 따라갈 점: 씬 1 ~ 3 은 머리 x 만, 씬 4 는 몸 가운데(x · z)
 void followCamera(float a) {
-    if (!follow) return;
-    if (simTime < S4_T) { camCenter.x += (headX - 1.6f - camCenter.x) * a; return; }
-    V3 m = spineP[SPINE_N / 2];
-    camCenter.x += (m.x - camCenter.x) * a;
-    camCenter.z += (m.z - camCenter.z) * a;
+    if (follow) camCenter.x += (headX - 1.6f - camCenter.x) * a;
 }
 
 void takeShots() {
@@ -1383,7 +1311,7 @@ int main(int argc, char** argv) {
         V3 p(U(starRng), std::fabs(U(starRng)) * 0.8f + 0.05f, U(starRng));
         bgStars.push_back(p * (100.0f / len(p)));
         // 바다 부유물: 출구 너머 바다 상자 안(렌더링 때 천천히 가라앉고 바닥에서 다시 시작)
-        seaSnow.push_back(V3(SEA_X0 + 9 + U(starRng) * 11, BED_Y + (U(starRng) + 1) * 3, U(starRng) * 9));
+        seaSnow.push_back(V3(SEA_X0 + 19 + U(starRng) * 21, BED_Y + (U(starRng) + 1) * 3, U(starRng) * 9));
     }
 
     resetShow();
