@@ -122,7 +122,7 @@ float curA = 0;          // 현재 진폭
 float effort = 0;        // 현재 힘 e
 
 // ───────────── 드론 ─────────────
-enum Role { R_LINE, R_SHARK, R_CROWD };
+enum Role { R_LINE, R_SHARK, R_CROWD, R_WEED, R_CORAL, R_FISH, R_BUBBLE };   // R_WEED 부터는 바닷속 배경
 enum Part { P_BODY, P_HEAD, P_PHONE };
 
 struct Drone {
@@ -450,6 +450,104 @@ void buildCrowd() {
     }
 }
 
+// ───────────── 바닷속 배경 (해초 · 산호 · 물고기 · 물방울) ─────────────
+// 모두 드론(빛 점)으로 만든다. 수로 안에는 해초 · 물방울 · 물고기 떼, 출구 너머 바다에는 산호초와 물고기 떼
+const float SEA_X0 = CH_LEN / 2;           // 수로 출구(여기부터 바다)
+
+struct Strand { V3 root; float H, phase; };          // 해초 한 줄기
+std::vector<Strand> strands;
+
+struct School { int kind; Col c; float spread; };    // 물고기 떼(kind: 이동 경로 종류)
+std::vector<School> schools;
+
+const Col C_WEED_ROOT{0.10f, 0.55f, 0.30f};
+const Col C_WEED_TIP{0.55f, 1.00f, 0.55f};
+const Col C_BUBBLE{0.75f, 0.90f, 1.00f};
+
+Col mixCol0(Col a, Col b, float t) {
+    return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t};
+}
+
+void addSeaDrone(Role role, V3 off, V3 start, Col c, int pid, float h, float t0) {
+    Drone d;
+    d.role = role; d.off = off; d.start = start; d.pos = start; d.led = c;
+    d.pid = pid; d.ringR = h;          // ringR 를 매개변수 h(줄기 높이 비율 · 꼬리 여부 등)로 쓴다
+    d.t0 = t0; d.dur = 2.5f;
+    d.phase = rnd(0, 2 * PI);
+    drones.push_back(d);
+}
+
+// 가지 산호: 줄기에서 2갈래씩 두 번 갈라진다(가지마다 점 3개)
+void coralBranch(std::vector<V3>& pts, V3 p, V3 dir, float l, int depth) {
+    for (int i = 1; i <= 3; i++) pts.push_back(p + dir * (l * i / 3));
+    if (depth == 0) return;
+    V3 q = p + dir * l;
+    for (int k = -1; k <= 1; k += 2) {
+        float a = k * rnd(0.45f, 0.75f), b = rnd(0, 2 * PI);
+        V3 side = norm(V3(std::cos(b), 0, std::sin(b)));
+        V3 nd = norm(dir * std::cos(a) + side * std::sin(a));
+        coralBranch(pts, q, nd, l * 0.72f, depth - 1);
+    }
+}
+
+void buildSea() {
+    strands.clear(); schools.clear();
+    // ① 해초: 수로 바닥 가장자리 · 바깥, 출구 너머 바다까지
+    for (int i = 0; i < 80; i++) {
+        Strand s;
+        float x = rnd(-CH_LEN / 2, SEA_X0 + 12);
+        float side = rnd(0, 1) < 0.5f ? -1.0f : 1.0f;
+        float z = side * rnd(0.95f, 5.0f);
+        bool inside = std::fabs(z) < CH_HALF;
+        s.root = V3(x, BED_Y, z);
+        s.H = inside ? rnd(0.55f, 0.85f) : rnd(1.0f, 2.0f);   // 수로 안은 낮게(부캉이 아래)
+        s.phase = rnd(0, 2 * PI);
+        strands.push_back(s);
+        int n = 9;
+        for (int k = 0; k < n; k++) {
+            float h = k / (float)(n - 1);
+            addSeaDrone(R_WEED, V3(0, 0, 0), s.root, mixCol0(C_WEED_ROOT, C_WEED_TIP, h), i, h, 0.5f + rnd(0, 2.0f));
+        }
+    }
+    // ② 산호초: 출구 너머 바다(부캉이 길 |z| < 1.3 은 비운다) + 출구 앞 수로 바깥에 몇 개
+    const Col CC[4] = {{1.0f, 0.42f, 0.62f}, {1.0f, 0.62f, 0.30f}, {0.78f, 0.46f, 1.0f}, {1.0f, 0.85f, 0.45f}};
+    for (int i = 0; i < 18; i++) {
+        float x = i < 4 ? rnd(SEA_X0 - 3.5f, SEA_X0) : rnd(SEA_X0 + 0.5f, SEA_X0 + 14);
+        float side = rnd(0, 1) < 0.5f ? -1.0f : 1.0f;
+        float z = side * (i < 4 ? rnd(2.3f, 4.5f) : rnd(1.4f, 6.5f));
+        V3 base(x, BED_Y, z);
+        Col c = CC[i % 4];
+        std::vector<V3> pts;
+        if (i % 3 == 2) {   // 둥근 산호(뇌산호): 반구 표면
+            float r = rnd(0.45f, 0.7f);
+            for (int k = 0; k < 24; k++) {
+                float y = (k + 0.5f) / 24, rr = std::sqrt(1 - y * y), a = k * 2.39996f;
+                pts.push_back(base + V3(r * rr * std::cos(a), r * y * 0.8f, r * rr * std::sin(a)));
+            }
+        } else {            // 가지 산호
+            coralBranch(pts, base, norm(V3(rnd(-0.2f, 0.2f), 1, rnd(-0.2f, 0.2f))), rnd(0.5f, 0.75f), 2);
+        }
+        for (auto& p : pts) addSeaDrone(R_CORAL, p, base, c, i, clamp01((p.y - BED_Y) / 1.2f), 1.0f + rnd(0, 2.5f));
+    }
+    // ③ 물고기 떼: 0 = 수로를 오가는 떼, 1 · 2 = 바다의 산호 위를 도는 떼
+    const Col FC[3] = {{1.0f, 0.85f, 0.30f}, {1.0f, 0.55f, 0.22f}, {0.50f, 0.90f, 1.00f}};
+    for (int s = 0; s < 3; s++) {
+        schools.push_back({s, FC[s], s == 0 ? 0.55f : 0.8f});
+        int n = s == 0 ? 14 : 18;
+        for (int i = 0; i < n; i++) {
+            V3 o(rnd(-1, 1) * schools[s].spread, rnd(-1, 1) * 0.25f, rnd(-1, 1) * schools[s].spread * 0.6f);
+            for (int tail = 0; tail <= 1; tail++)   // 물고기 한 마리 = 머리 + 꼬리 드론 2대
+                addSeaDrone(R_FISH, o, o, FC[s], s, (float)tail, 2.0f + rnd(0, 1.5f));
+            drones.back().phase = drones[drones.size() - 2].phase;   // 머리 · 꼬리 같은 위상
+        }
+    }
+    // ④ 물방울: 바닥에서 떠올라 위로 사라지고 다시 반복
+    for (int i = 0; i < 50; i++) {
+        V3 root(rnd(-CH_LEN / 2, SEA_X0 + 12), BED_Y, rnd(-5, 5));
+        addSeaDrone(R_BUBBLE, root, root, C_BUBBLE, i, rnd(0.3f, 0.6f), rnd(0, 2.0f));
+    }
+}
+
 // 씬 2 시작: 사라졌던 부캉이 드론을 새 자리에서 다시 회오리로 모이게 한다
 void rearmShark(float t0, float x0, float vanishT) {
     headX = x0; swimV = 0;
@@ -531,6 +629,8 @@ void resetShow() {
 
     // 관람객 드론(씬 2부터 내려온다)
     buildCrowd();
+    // 바닷속 배경 드론(처음부터 바닥에서 자라 오른다)
+    buildSea();
 }
 
 // ───────────── 경계 드론 반응 ─────────────
@@ -589,6 +689,71 @@ Col mixCol(Col a, Col b, float t) {
     return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t};
 }
 
+// ───────────── 바닷속 배경 움직임 ─────────────
+// 부캉이 몸(머리 ~ 꼬리 구간의 척추선)에서 점 p 까지의 벡터
+V3 fromShark(V3 p) {
+    float x = std::max(headX - SHARK_L, std::min(headX, p.x));
+    return p - V3(x, SHARK_Y, 0);
+}
+
+// 물고기 떼 중심 경로
+V3 schoolCenter(int kind, float t) {
+    if (kind == 0) return V3(10.5f * std::sin(0.09f * t + 1.0f), -0.95f + 0.15f * std::sin(0.5f * t), 0.55f * std::sin(0.23f * t));
+    if (kind == 1) return V3(SEA_X0 + 5 + 4.0f * std::cos(0.25f * t), -0.75f + 0.2f * std::sin(0.6f * t), 3.0f * std::sin(0.25f * t));
+    return V3(SEA_X0 + 9 + 3.0f * std::cos(-0.3f * t + 2), -0.3f + 0.25f * std::sin(0.4f * t), -1 + 3.5f * std::sin(-0.3f * t + 2));
+}
+
+void updateSeaDrone(Drone& d) {
+    float t = simTime;
+    float vis = sharkVisible(t);
+    float grow = smooth((t - d.t0) / d.dur);   // 처음 나타날 때(자라 오르기 · 켜지기)
+    if (d.role == R_WEED) {
+        // 해초: 줄기 높이 h 에서 흔들림 = 진폭 · h^1.6 · sin(ωt + 위치 위상) — 뿌리는 고정, 끝으로 갈수록 크게
+        const Strand& s = strands[d.pid];
+        float h = d.ringR;
+        float sway = std::pow(h, 1.6f);
+        float a = 1.1f * t + 0.6f * s.root.x + s.phase;
+        float bend = 0.18f * h * h * s.H;   // 줄기마다 한쪽으로 살짝 굽은 모양(위상 방향)
+        V3 p = s.root + V3((0.26f * std::sin(a) * sway + bend * std::cos(s.phase)) * grow, h * s.H * grow,
+                           (0.16f * std::sin(0.8f * a + 1.3f) * sway + bend * std::sin(s.phase)) * grow);
+        // 부캉이 물살: 가까이 지나가면 바깥쪽으로 밀리며 파르르 떤다
+        V3 v = fromShark(s.root + V3(0, s.H * 0.5f, 0));
+        float push = vis * std::exp(-(v.x * v.x + v.z * v.z) / 1.4f) * sway;
+        p = p + V3(0.10f * std::sin(7 * t + s.phase), 0, (s.root.z > 0 ? 1 : -1) * 0.30f) * push;
+        d.pos = p;
+        d.bright = grow * (0.50f + 0.25f * h + 0.15f * push);
+        d.size = 0.75f;
+    } else if (d.role == R_CORAL) {
+        // 산호: 바닥에서 자라 오르고, 은은하게 숨 쉬듯 밝기가 오르내린다
+        d.pos = lerp(d.start, d.off, grow);
+        d.bright = grow * (0.70f + 0.15f * std::sin(1.3f * t + d.phase));
+        d.size = 0.85f;
+    } else if (d.role == R_FISH) {
+        // 물고기: 떼 중심 경로 + 각자 자리 + 꼬물거림. 부캉이가 다가오면 바깥으로 흩어진다
+        int k = d.pid;
+        V3 c = schoolCenter(k, t), c0 = schoolCenter(k, t - 0.1f);
+        V3 head = norm(c - c0);
+        V3 p = c + d.off + V3(0, 0.05f * std::sin(3 * t + d.phase), 0.05f * std::cos(2.6f * t + d.phase));
+        V3 v = fromShark(p);
+        float dist = len(v);
+        if (dist < 1.9f) p = p + norm(v + V3(0, 0.15f, 0)) * ((1.9f - dist) * 1.3f * vis);
+        if (d.ringR > 0.5f) {   // 꼬리: 머리 뒤에서 좌우로 꼬리를 친다
+            V3 side(head.z, 0, -head.x);
+            p = p - head * 0.15f + side * (0.04f * std::sin(9 * t + d.phase));
+        }
+        d.pos = p;
+        d.bright = grow * (d.ringR > 0.5f ? 0.55f : 0.95f);
+        d.size = d.ringR > 0.5f ? 0.55f : 0.75f;
+    } else {
+        // 물방울: 바닥에서 떠올라(속도 ringR) 3.5 높이에서 사라지고 다시 바닥에서 시작
+        const float H = 3.5f;
+        float y = std::fmod(t * d.ringR + d.phase * H / (2 * PI), H);
+        d.pos = d.off + V3(0.06f * std::sin(3 * t + d.phase), y, 0.06f * std::cos(2.5f * t + d.phase));
+        d.bright = grow * 0.40f * (1 - y / H) * smooth(y / 0.3f);
+        d.size = 0.35f;
+    }
+}
+
 void updateCrowd(float dt) {
     // 고개 돌림: 부캉이 몸 중심을 향하는 각도를 천천히 따라간다(부캉이가 안 보이면 정면)
     float vis = sharkVisible(simTime);
@@ -626,6 +791,8 @@ void updateDrones(float dt) {
                 d.size += g * gl.grow;
                 d.led = mixCol(d.led, gl.gate > 0 ? C_GATE : C_GUIDE, g * std::max(gl.pulse, gl.gate));
             }
+        } else if (d.role >= R_WEED) {
+            updateSeaDrone(d);   // 바닷속 배경
         } else if (d.role == R_CROWD) {
             // 관람객: 하늘 → 자기 자리로 선형 보간(자리는 고개 돌림 · 숨쉬기로 조금씩 움직인다)
             const Person& P = crowd[d.pid];
@@ -729,7 +896,9 @@ const char* VS = R"(
 varying vec3 vP;   // 눈 좌표계 위치
 varying vec3 vN;   // 눈 좌표계 법선
 varying vec4 vC;
+varying vec3 vW;   // 월드 위치(바닥 물빛 무늬용)
 void main() {
+    vW = gl_Vertex.xyz;
     vP = (gl_ModelViewMatrix * gl_Vertex).xyz;
     vN = gl_NormalMatrix * gl_Normal;   // 비균일 크기 변환에도 맞는 법선 변환(역전치)
     vC = gl_Color;
@@ -748,6 +917,15 @@ uniform vec3 uAmb;        // 주변광
 uniform float uKs;        // 정반사 계수
 uniform float uShin;      // 광택 지수
 uniform float uEmit;      // 자체 발광(LED)
+uniform float uTime;      // 시간(물빛 무늬가 일렁이게)
+uniform float uCaustic;   // 물빛 무늬 세기
+varying vec3 vW;
+// 바닥 물빛 무늬(코스틱): 방향이 다른 사인파 세 개를 겹쳐 밝은 그물 무늬를 만든다
+float caustic(vec2 p, float t) {
+    float a = sin(p.x * 2.1 + t * 0.9) + sin(p.y * 2.6 - t * 1.2) + sin((p.x + p.y) * 1.7 + t * 0.7);
+    float b = sin(p.x * 1.3 - p.y * 2.2 - t * 1.1) + sin(p.y * 1.1 + t * 0.5);
+    return pow(clamp(1.0 - abs(a * 0.33 + b * 0.25), 0.0, 1.0), 12.0);
+}
 vec3 phong(vec3 N, vec3 V, vec3 L, vec3 lc, vec3 c) {
     float diff = max(dot(N, L), 0.0);
     vec3 R = reflect(-L, N);
@@ -763,12 +941,13 @@ void main() {
              + phong(N, V, normalize(uL0), uL0c, c)
              + phong(N, V, normalize(uL1), uL1c, c);
     col = mix(col, c, uEmit);
+    col += uCaustic * vec3(0.22, 0.48, 0.58) * caustic(vW.xz, uTime);
     gl_FragColor = vec4(col, vC.a);
 }
 )";
 
 GLuint prog;
-GLint uL0, uL0c, uL1, uL1c, uAmb, uKs, uShin, uEmit;
+GLint uL0, uL0c, uL1, uL1c, uAmb, uKs, uShin, uEmit, uTime, uCaustic;
 
 GLuint compile(GLenum type, const char* src) {
     GLuint s = glCreateShader(type);
@@ -802,6 +981,7 @@ void initShader() {
     uL1 = glGetUniformLocation(prog, "uL1");   uL1c = glGetUniformLocation(prog, "uL1c");
     uAmb = glGetUniformLocation(prog, "uAmb"); uKs = glGetUniformLocation(prog, "uKs");
     uShin = glGetUniformLocation(prog, "uShin"); uEmit = glGetUniformLocation(prog, "uEmit");
+    uTime = glGetUniformLocation(prog, "uTime"); uCaustic = glGetUniformLocation(prog, "uCaustic");
 }
 
 void material(float ks, float shin, float emit) {
@@ -870,7 +1050,9 @@ void drawGlow() {
 void drawFloor() {
     const float X = 30, Z = 20;
     material(0.15f, 16, 0);
-    glColor3f(0.06f, 0.08f, 0.11f);
+    glUniform1f(uTime, simTime);
+    glUniform1f(uCaustic, 0.16f);
+    glColor3f(0.05f, 0.09f, 0.12f);   // 바다 밑 모래(푸른 기)
     glNormal3f(0, 1, 0);
     glBegin(GL_QUADS);
     glVertex3f(-X, BED_Y, Z); glVertex3f(X, BED_Y, Z);
@@ -901,7 +1083,7 @@ void drawHud() {
 }
 
 void render() {
-    glClearColor(0.008f, 0.012f, 0.03f, 1);
+    glClearColor(0.004f, 0.022f, 0.045f, 1);   // 깊은 바닷물 색
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     // 시점 변환: 궤도 카메라(따라가기 켜면 부캉이를 따라 중심 이동)
@@ -925,9 +1107,12 @@ void render() {
     glEnable(GL_POINT_SMOOTH);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE);
     glPointSize(1.5f);
-    glColor4f(0.7f, 0.75f, 1.0f, 0.35f);
+    glColor4f(0.6f, 0.8f, 0.9f, 0.30f);   // 바다 부유물(마린 스노): 천천히 가라앉는 작은 입자
     glBegin(GL_POINTS);
-    for (auto& s : bgStars) glVertex3f(s.x, s.y, s.z);
+    for (auto& s : bgStars) {
+        float y = BED_Y + std::fmod(s.y - BED_Y - 0.08f * simTime + 800.0f, 8.0f);
+        glVertex3f(s.x + 0.2f * std::sin(0.3f * simTime + s.z), y, s.z);
+    }
     glEnd();
 
     // ① 바닥: 깊이 쓰기 켜고 퐁 셰이더로
@@ -1073,14 +1258,14 @@ int main(int argc, char** argv) {
     std::mt19937 starRng(3);
     std::uniform_real_distribution<float> U(-1, 1);
     for (int i = 0; i < 700; i++) {
-        V3 p(U(starRng), std::fabs(U(starRng)) * 0.8f + 0.05f, U(starRng));
-        bgStars.push_back(p * (100.0f / len(p)));
+        // 장면 둘레 상자 안에 흩어 둔다(렌더링 때 천천히 가라앉고 바닥에서 다시 시작)
+        bgStars.push_back(V3(U(starRng) * 32 + 6, BED_Y + (U(starRng) + 1) * 4, U(starRng) * 16));
     }
 
     resetShow();
-    int nLine = 0, nShark = 0, nCrowd = 0;
-    for (auto& d : drones) (d.role == R_LINE ? nLine : d.role == R_SHARK ? nShark : nCrowd)++;
-    std::printf("드론 군집 — 부캉이의 바다 귀환 (수로 경계 %d대 · 부캉이 %d대 · 관람객 %d대)\n", nLine, nShark, nCrowd);
+    int nLine = 0, nShark = 0, nCrowd = 0, nSea = 0;
+    for (auto& d : drones) (d.role == R_LINE ? nLine : d.role == R_SHARK ? nShark : d.role == R_CROWD ? nCrowd : nSea)++;
+    std::printf("드론 군집 — 부캉이의 바다 귀환 (수로 경계 %d대 · 부캉이 %d대 · 관람객 %d대 · 바닷속 %d대)\n", nLine, nShark, nCrowd, nSea);
     std::printf("조작: 마우스 끌기·방향키 = 카메라 회전 | 휠 = 확대·축소 | 스페이스 = 일시정지 | F = 따라가기\n");
     std::printf("      +/- = 재생 속도 | [ ] = 유영 진폭 | 1~%d = 씬 이동 | R = 처음부터 | ESC = 종료\n\n", SCENE_COUNT);
 
