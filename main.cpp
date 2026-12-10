@@ -83,7 +83,12 @@ const Key RHYTHM[] = {
     {39.6f, 0.25f}, {41.0f, 0.35f}, {46.5f, 0.35f},  // 관람객 아래를 천천히
     {47.2f, 1.00f}, {49.5f, 1.00f},                  // 돌진 — 관람객이 들썩이고 휴대폰 불빛
     {50.6f, 0.15f}, {52.5f, 0.15f},                  // 활주
-    {53.5f, 0.35f}, {99.0f, 0.35f},
+    {53.5f, 0.35f}, {60.0f, 0.35f},
+    // 씬 3(60 ~ 90초): 다시 나타나 경계 드론의 빛 안내를 받으며 출구로 나아간다(망설임 없이)
+    {60.5f, 0.00f}, {68.6f, 0.00f},
+    {69.6f, 0.30f}, {71.0f, 0.60f}, {78.0f, 0.60f},  // 빛을 따라 힘차게
+    {79.0f, 1.00f}, {82.0f, 1.00f},                  // 출구가 보이자 돌진
+    {83.0f, 0.60f}, {99.0f, 0.60f},
 };
 const float VANISH_T = 25.0f;      // 씬 1: 사라지는 회오리 시작(꼬리부터)
 const float S2_T = 30.0f;          // 씬 2 시작
@@ -92,9 +97,14 @@ const float S2_GO = 40.5f;         // 씬 2: 전진 시작
 const float S2_VANISH = 55.0f;     // 씬 2: 사라지는 회오리 시작
 const float S2_CHEER = 47.0f;      // 씬 2: 관람객 환호(휴대폰 불빛) 시작
 const float S2_X0 = -7.0f;         // 씬 2: 부캉이가 다시 나타나는 자리(머리 x)
+const float S3_T = 60.0f;          // 씬 3 시작
+const float S3_APPEAR = 61.0f;     // 씬 3: 부캉이가 회오리로 다시 모이기 시작
+const float S3_GO = 70.0f;         // 씬 3: 전진 시작
+const float S3_X0 = -2.0f;         // 씬 3: 다시 나타나는 자리(머리 x)
+const float S3_GUIDE = 62.0f;      // 씬 3: 경계 드론 빛 안내 시작
 
 // 부캉이가 앞으로 나아가는 구간
-bool canMove(float t) { return (t >= SWIM_GO && t < S2_T) || t >= S2_GO; }
+bool canMove(float t) { return (t >= SWIM_GO && t < S2_T) || (t >= S2_GO && t < S3_T) || t >= S3_GO; }
 float effortAt(float t) {
     const int n = sizeof(RHYTHM) / sizeof(RHYTHM[0]);
     for (int i = 0; i + 1 < n; i++)
@@ -336,7 +346,8 @@ struct Scene { float t; const char* name; };
 const Scene SCENES[] = {
     {0.0f,  "씬 1 — 좁은 수로에서 유영하는 부캉이"},
     {S2_T,  "씬 2 — 부캉이를 보러 온 사람들"},
-    {60.0f, "씬 3 — 헤엄치면서 바다로 나가는 부캉이 (준비 중)"},
+    {S3_T,  "씬 3 — 헤엄치면서 바다로 나가는 부캉이"},
+    {90.0f, "씬 4 — 바다를 자유롭게 헤엄치는 부캉이 (준비 중)"},
 };
 
 // ───────────── 관람객 (씬 2) ─────────────
@@ -459,7 +470,8 @@ void rearmShark(float t0, float x0, float vanishT) {
 // 부캉이가 형상을 갖추고 보이는 정도(경계 드론 · 관람객 반응 세기)
 float sharkVisible(float t) {
     return smooth((t - 8.0f) / 2.5f) * (1 - smooth((t - VANISH_T - 0.5f) / 2.5f))
-         + smooth((t - (S2_APPEAR + 5.5f)) / 2.5f) * (1 - smooth((t - S2_VANISH - 0.5f) / 2.5f));
+         + smooth((t - (S2_APPEAR + 5.5f)) / 2.5f) * (1 - smooth((t - S2_VANISH - 0.5f) / 2.5f))
+         + smooth((t - (S3_APPEAR + 5.5f)) / 2.5f);
 }
 const int SCENE_COUNT = sizeof(SCENES) / sizeof(SCENES[0]);
 const int SCENE_TOTAL = 4;
@@ -539,6 +551,40 @@ LineReact lineReaction(float x) {
     return {prox, strength * std::max(0.0f, w)};
 }
 
+// ───────────── 씬 3 빛 안내 ─────────────
+// 경계 드론은 움직이지 않고 빛만 바뀐다.
+//   ① 달리는 빛: 부캉이 머리 앞에서 출구 쪽으로 빛 펄스가 연달아 달려간다(활주로 유도등처럼)
+//   ② 지나온 길: 부캉이 꼬리 뒤쪽 경계는 어둡게 — 앞으로 갈 길만 돋보이게
+//   ③ 출구 문: 수로 끝 드론들이 청록색으로 크게 깜빡인다
+const Col C_GUIDE{0.45f, 0.95f, 1.00f};   // 안내 빛(청록)
+const Col C_GATE{0.35f, 1.00f, 0.70f};    // 출구 문(초록빛)
+struct GuideLight { float add, dim, grow, pulse, gate; };
+
+GuideLight guideLight(float x, float t) {
+    GuideLight g{0, 0, 0, 0, 0};
+    float ahead = x - headX;                       // 머리 앞 거리(+면 앞)
+    if (ahead > -0.5f) {
+        float front = smooth((ahead + 0.5f) / 1.0f);
+        float path = 0.35f * front;                // 앞길 전체를 은은하게 켠다(갈 길)
+        // 펄스: 초속 5 로 앞으로 달리고, 3.0 간격으로 이어진다
+        float ph = (ahead - 5.0f * t) / 3.0f;
+        float c = std::cos(2 * PI * (ph - std::floor(ph)));
+        float pulse = std::pow(std::max(0.0f, c), 4.0f) * front;
+        g.pulse = std::max(path, pulse);
+        g.add = 0.15f * front + 0.55f * pulse;
+        g.grow = 0.7f * pulse;
+    }
+    float behind = (headX - SHARK_L) - x;          // 꼬리 뒤 거리
+    g.dim = 0.65f * smooth((behind - 0.5f) / 2.5f);
+    if (x > CH_LEN / 2 - 1.3f) {                   // 출구 문(끝 3대씩)
+        g.gate = 0.6f + 0.4f * std::sin(2 * PI * 1.2f * t);
+        g.add = std::max(g.add, 0.6f * g.gate);
+        g.grow = std::max(g.grow, 0.9f * g.gate);
+        g.dim = 0;
+    }
+    return g;
+}
+
 Col mixCol(Col a, Col b, float t) {
     return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t};
 }
@@ -572,10 +618,21 @@ void updateDrones(float dt) {
             d.bright = on * std::min(1.0f, ripple + ready * (0.35f * r.prox + 0.35f * r.wave));
             d.size = 1 + ready * (0.45f * r.prox + 0.25f * r.wave);
             d.led = mixCol(C_LINE, C_REACT, ready * 0.85f * r.prox);
+            // 씬 3 빛 안내: 위치는 그대로, 빛만으로 출구까지 길을 연다
+            float g = smooth((simTime - S3_GUIDE) / 2.0f);
+            if (g > 0) {
+                GuideLight gl = guideLight(d.off.x, simTime);
+                d.bright = on * std::min(1.0f, d.bright * (1 - g * gl.dim) + g * gl.add);
+                d.size += g * gl.grow;
+                d.led = mixCol(d.led, gl.gate > 0 ? C_GATE : C_GUIDE, g * std::max(gl.pulse, gl.gate));
+            }
         } else if (d.role == R_CROWD) {
             // 관람객: 하늘 → 자기 자리로 선형 보간(자리는 고개 돌림 · 숨쉬기로 조금씩 움직인다)
             const Person& P = crowd[d.pid];
             d.pos = lerp(d.start, personPoint(P, d.off, d.part, simTime), e);
+            // 씬 3: 한 사람씩 하늘로 떠나며 꺼진다(자리 → 하늘로 선형 보간)
+            float leave = smooth((simTime - (S3_T + 0.3f + 0.35f * d.pid)) / 2.5f);
+            if (leave > 0) d.pos = lerp(d.pos, d.pos + V3(0, 4.5f, 1.0f), leave);
             if (d.part == P_PHONE) {
                 // 휴대폰: 들어 올린 동안만 켜지고, 가끔 사진 찍듯 번쩍인다
                 float raise = smooth((simTime - S2_CHEER - 0.3f) / 0.6f) * (1 - smooth((simTime - S2_CHEER - 5.0f) / 1.0f));
@@ -587,6 +644,7 @@ void updateDrones(float dt) {
                 d.bright = on * (d.part == P_HEAD ? 0.50f : 0.38f * (1 - 0.65f * clamp01(-d.off.y / 0.93f)));   // 부캉이가 돋보이게 은은하게
                 d.size = 0.7f;
             }
+            d.bright *= 1 - leave;
         } else {
             d.pos = sharkDronePos(d, sharkPoint(d.off));   // 회오리 → 나선 하강 → (움직이는) 형상 자리
             // 힘을 낼수록 몸 전체가 밝아진다(돌진 때 가장 밝게)
@@ -607,6 +665,7 @@ void processScenes() {
         if (simTime >= SCENES[i].t) sc = i;
     if (sc != curScene) {
         if (sc == 1 && curScene == 0) rearmShark(S2_APPEAR, S2_X0, S2_VANISH);
+        if (sc == 2 && curScene == 1) rearmShark(S3_APPEAR, S3_X0, 1e8f);   // 씬 3 은 사라지지 않고 씬 4 로 이어진다
         curScene = sc;
         sceneCamera(sc);
         std::printf("[%5.1f초] %s\n", simTime, SCENES[sc].name);
@@ -638,7 +697,8 @@ struct CamPose { float yaw, pitch, dist, cy, cz; };
 const CamPose SCENE_CAM[] = {
     {0.45f, 0.62f, 8.5f, -0.2f, 0.0f},   // 씬 1: 비스듬히 내려다보기
     {0.20f, 0.70f, 9.5f, 0.0f, 1.2f},    // 씬 2: 관람객 어깨 너머로 수로를 내려다보기
-    {0.45f, 0.62f, 8.5f, -0.2f, 0.0f},   // 씬 3: (준비 중)
+    {-0.80f, 0.55f, 8.5f, -0.2f, 0.0f},  // 씬 3: 부캉이 비스듬히 뒤에서 출구 쪽을 바라보는 추적 시점
+    {-0.80f, 0.55f, 8.5f, -0.2f, 0.0f},  // 씬 4: (준비 중)
 };
 CamPose camFrom, camTo;
 float camT0 = -100;
@@ -830,8 +890,8 @@ void drawHud() {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glColor4f(0.8f, 0.85f, 0.95f, 0.9f);
     char buf[128];
-    std::snprintf(buf, sizeof buf, "%d/%d   %.1fs   x%.2g   A=%.2f (%.2f)   e=%.2f   v=%.2f%s%s", curScene + 1, SCENE_TOTAL,
-                  simTime, speed, curA, waveA, effort, swimV,
+    std::snprintf(buf, sizeof buf, "%d/%d   %.1fs   x%.2g   A=%.2f (%.2f)   e=%.2f   v=%.2f   x=%.1f%s%s", curScene + 1, SCENE_TOTAL,
+                  simTime, speed, curA, waveA, effort, swimV, headX,
                   follow ? "   [F]" : "", paused ? "   ||" : "");
     glRasterPos2i(14, winH - 24);
     glutBitmapString(GLUT_BITMAP_HELVETICA_18, (const unsigned char*)buf);
