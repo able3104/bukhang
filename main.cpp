@@ -100,7 +100,7 @@ const float S2_X0 = -7.0f;         // 씬 2: 부캉이가 다시 나타나는 �
 const float S3_T = 60.0f;          // 씬 3 시작
 const float S3_APPEAR = 61.0f;     // 씬 3: 부캉이가 회오리로 다시 모이기 시작
 const float S3_GO = 70.0f;         // 씬 3: 전진 시작
-const float S3_X0 = -2.0f;         // 씬 3: 다시 나타나는 자리(머리 x)
+const float S3_X0 = 4.0f;          // 씬 3: 다시 나타나는 자리(머리 x) — 84초 무렵 출구를 빠져나가 바다로
 const float S3_GUIDE = 62.0f;      // 씬 3: 경계 드론 빛 안내 시작
 
 // 부캉이가 앞으로 나아가는 구간
@@ -451,8 +451,15 @@ void buildCrowd() {
 }
 
 // ───────────── 바닷속 배경 (해초 · 산호 · 물고기 · 물방울) ─────────────
-// 모두 드론(빛 점)으로 만든다. 수로 안에는 해초 · 물방울 · 물고기 떼, 출구 너머 바다에는 산호초와 물고기 떼
+// 모두 드론(빛 점)으로 만든다. 수로(도시 하천)에는 두지 않고 **출구 너머 바다**에만 둔다.
+// 씬 3 에서 부캉이가 출구에 다가가면 출구에서 바깥쪽으로 차례로 자라 오르고 켜지며 바다가 펼쳐진다.
 const float SEA_X0 = CH_LEN / 2;           // 수로 출구(여기부터 바다)
+const float SEA_OPEN = 72.0f;              // 바다가 펼쳐지기 시작하는 시각(씬 3)
+
+// 바다 위치 x 가 펼쳐지는 시각: 출구에서 멀수록 늦게(초당 1.4 씩 바깥으로)
+float seaRevealT(float x) { return SEA_OPEN + std::max(0.0f, x - SEA_X0) * 0.7f; }
+// 바다 전체가 드러난 정도(배경색 · 물빛 무늬 · 부유물)
+float seaOpen(float t) { return smooth((t - (SEA_OPEN + 2.0f)) / 6.0f); }
 
 struct Strand { V3 root; float H, phase; };          // 해초 한 줄기
 std::vector<Strand> strands;
@@ -495,12 +502,12 @@ void buildSea() {
     // ① 해초: 수로 바닥 가장자리 · 바깥, 출구 너머 바다까지
     for (int i = 0; i < 80; i++) {
         Strand s;
-        float x = rnd(-CH_LEN / 2, SEA_X0 + 12);
+        float x = rnd(SEA_X0 + 0.3f, SEA_X0 + 17);
         float side = rnd(0, 1) < 0.5f ? -1.0f : 1.0f;
-        float z = side * rnd(0.95f, 5.0f);
-        bool inside = std::fabs(z) < CH_HALF;
+        float z = side * rnd(0.5f, 6.5f);
+        bool inside = std::fabs(z) < 1.3f;   // 부캉이가 지나갈 길
         s.root = V3(x, BED_Y, z);
-        s.H = inside ? rnd(0.55f, 0.85f) : rnd(1.0f, 2.0f);   // 수로 안은 낮게(부캉이 아래)
+        s.H = inside ? rnd(0.45f, 0.75f) : rnd(1.0f, 2.0f);   // 부캉이 길 위는 낮게(부캉이 아래)
         s.phase = rnd(0, 2 * PI);
         strands.push_back(s);
         int n = 9;
@@ -512,9 +519,9 @@ void buildSea() {
     // ② 산호초: 출구 너머 바다(부캉이 길 |z| < 1.3 은 비운다) + 출구 앞 수로 바깥에 몇 개
     const Col CC[4] = {{1.0f, 0.42f, 0.62f}, {1.0f, 0.62f, 0.30f}, {0.78f, 0.46f, 1.0f}, {1.0f, 0.85f, 0.45f}};
     for (int i = 0; i < 18; i++) {
-        float x = i < 4 ? rnd(SEA_X0 - 3.5f, SEA_X0) : rnd(SEA_X0 + 0.5f, SEA_X0 + 14);
+        float x = rnd(SEA_X0 + 0.8f, SEA_X0 + 16);
         float side = rnd(0, 1) < 0.5f ? -1.0f : 1.0f;
-        float z = side * (i < 4 ? rnd(2.3f, 4.5f) : rnd(1.4f, 6.5f));
+        float z = side * rnd(1.4f, 6.5f);
         V3 base(x, BED_Y, z);
         Col c = CC[i % 4];
         std::vector<V3> pts;
@@ -529,7 +536,7 @@ void buildSea() {
         }
         for (auto& p : pts) addSeaDrone(R_CORAL, p, base, c, i, clamp01((p.y - BED_Y) / 1.2f), 1.0f + rnd(0, 2.5f));
     }
-    // ③ 물고기 떼: 0 = 수로를 오가는 떼, 1 · 2 = 바다의 산호 위를 도는 떼
+    // ③ 물고기 떼: 0 = 출구 앞 바다에서 맴도는 떼(부캉이가 나오면 흩어진다), 1 · 2 = 산호 위를 도는 떼
     const Col FC[3] = {{1.0f, 0.85f, 0.30f}, {1.0f, 0.55f, 0.22f}, {0.50f, 0.90f, 1.00f}};
     for (int s = 0; s < 3; s++) {
         schools.push_back({s, FC[s], s == 0 ? 0.55f : 0.8f});
@@ -543,7 +550,7 @@ void buildSea() {
     }
     // ④ 물방울: 바닥에서 떠올라 위로 사라지고 다시 반복
     for (int i = 0; i < 50; i++) {
-        V3 root(rnd(-CH_LEN / 2, SEA_X0 + 12), BED_Y, rnd(-5, 5));
+        V3 root(rnd(SEA_X0 + 0.5f, SEA_X0 + 16), BED_Y, rnd(-5, 5));
         addSeaDrone(R_BUBBLE, root, root, C_BUBBLE, i, rnd(0.3f, 0.6f), rnd(0, 2.0f));
     }
 }
@@ -698,7 +705,7 @@ V3 fromShark(V3 p) {
 
 // 물고기 떼 중심 경로
 V3 schoolCenter(int kind, float t) {
-    if (kind == 0) return V3(10.5f * std::sin(0.09f * t + 1.0f), -0.95f + 0.15f * std::sin(0.5f * t), 0.55f * std::sin(0.23f * t));
+    if (kind == 0) return V3(SEA_X0 + 3 + 2.2f * std::cos(0.35f * t), -0.85f + 0.15f * std::sin(0.5f * t), 1.8f * std::sin(0.35f * t));
     if (kind == 1) return V3(SEA_X0 + 5 + 4.0f * std::cos(0.25f * t), -0.75f + 0.2f * std::sin(0.6f * t), 3.0f * std::sin(0.25f * t));
     return V3(SEA_X0 + 9 + 3.0f * std::cos(-0.3f * t + 2), -0.3f + 0.25f * std::sin(0.4f * t), -1 + 3.5f * std::sin(-0.3f * t + 2));
 }
@@ -706,7 +713,9 @@ V3 schoolCenter(int kind, float t) {
 void updateSeaDrone(Drone& d) {
     float t = simTime;
     float vis = sharkVisible(t);
-    float grow = smooth((t - d.t0) / d.dur);   // 처음 나타날 때(자라 오르기 · 켜지기)
+    // 나타나기: 씬 3 에서 출구부터 바깥쪽으로 차례로 자라 오르고 켜진다
+    float x = d.role == R_WEED ? strands[d.pid].root.x : d.role == R_FISH ? schoolCenter(d.pid, t).x : d.off.x;
+    float grow = smooth((t - seaRevealT(x) - (d.t0 - 2.0f) * 0.4f) / d.dur);
     if (d.role == R_WEED) {
         // 해초: 줄기 높이 h 에서 흔들림 = 진폭 · h^1.6 · sin(ωt + 위치 위상) — 뿌리는 고정, 끝으로 갈수록 크게
         const Strand& s = strands[d.pid];
@@ -941,7 +950,7 @@ void main() {
              + phong(N, V, normalize(uL0), uL0c, c)
              + phong(N, V, normalize(uL1), uL1c, c);
     col = mix(col, c, uEmit);
-    col += uCaustic * vec3(0.22, 0.48, 0.58) * caustic(vW.xz, uTime);
+    col += uCaustic * smoothstep(12.0, 15.0, vW.x) * vec3(0.22, 0.48, 0.58) * caustic(vW.xz, uTime);   // 출구 너머 바다에만
     gl_FragColor = vec4(col, vC.a);
 }
 )";
@@ -1051,17 +1060,28 @@ void drawFloor() {
     const float X = 30, Z = 20;
     material(0.15f, 16, 0);
     glUniform1f(uTime, simTime);
-    glUniform1f(uCaustic, 0.16f);
-    glColor3f(0.05f, 0.09f, 0.12f);   // 바다 밑 모래(푸른 기)
+    float so = seaOpen(simTime);
+    glUniform1f(uCaustic, 0.16f * so);   // 물빛 무늬: 바다가 펼쳐지면서 켜진다(셰이더에서 바다 구간만)
+    // 수로 구간은 어두운 회색, 출구 너머는 바다가 펼쳐지면 푸른 모래색으로(꼭짓점 색 보간)
+    const float CAN[3] = {0.06f, 0.08f, 0.11f}, SEA[3] = {0.05f, 0.10f, 0.14f};
+    float sea[3];
+    for (int i = 0; i < 3; i++) sea[i] = CAN[i] + (SEA[i] - CAN[i]) * so;
+    const float xs[4] = {-X, SEA_X0 - 0.5f, SEA_X0 + 2.5f, X};
     glNormal3f(0, 1, 0);
     glBegin(GL_QUADS);
-    glVertex3f(-X, BED_Y, Z); glVertex3f(X, BED_Y, Z);
-    glVertex3f(X, BED_Y, -Z); glVertex3f(-X, BED_Y, -Z);
+    for (int k = 0; k < 3; k++) {
+        const float* c0 = k == 0 ? CAN : (k == 1 ? CAN : sea);
+        const float* c1 = k == 0 ? CAN : sea;
+        glColor3fv(c0); glVertex3f(xs[k], BED_Y, Z);
+        glColor3fv(c1); glVertex3f(xs[k + 1], BED_Y, Z);
+        glColor3fv(c1); glVertex3f(xs[k + 1], BED_Y, -Z);
+        glColor3fv(c0); glVertex3f(xs[k], BED_Y, -Z);
+    }
     glEnd();
 }
 
 // ───────────── 렌더링 ─────────────
-std::vector<V3> bgStars;
+std::vector<V3> bgStars, seaSnow;   // 밤하늘 별 · 바다 부유물
 
 void drawHud() {
     glUseProgram(0);
@@ -1083,7 +1103,9 @@ void drawHud() {
 }
 
 void render() {
-    glClearColor(0.004f, 0.022f, 0.045f, 1);   // 깊은 바닷물 색
+    // 배경색: 밤 수로 → (씬 3 에서 바다가 펼쳐지면) 깊은 바닷물 색
+    float so = seaOpen(simTime);
+    glClearColor(0.008f - 0.004f * so, 0.012f + 0.010f * so, 0.03f + 0.015f * so, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     // 시점 변환: 궤도 카메라(따라가기 켜면 부캉이를 따라 중심 이동)
@@ -1107,10 +1129,14 @@ void render() {
     glEnable(GL_POINT_SMOOTH);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE);
     glPointSize(1.5f);
-    glColor4f(0.6f, 0.8f, 0.9f, 0.30f);   // 바다 부유물(마린 스노): 천천히 가라앉는 작은 입자
+    glColor4f(0.7f, 0.75f, 1.0f, 0.35f * (1 - so));   // 밤하늘 별(바다가 펼쳐지면 사라진다)
     glBegin(GL_POINTS);
-    for (auto& s : bgStars) {
-        float y = BED_Y + std::fmod(s.y - BED_Y - 0.08f * simTime + 800.0f, 8.0f);
+    for (auto& s : bgStars) glVertex3f(s.x, s.y, s.z);
+    glEnd();
+    glColor4f(0.6f, 0.8f, 0.9f, 0.30f * so);         // 바다 부유물(마린 스노): 천천히 가라앉는 작은 입자
+    glBegin(GL_POINTS);
+    for (auto& s : seaSnow) {
+        float y = BED_Y + std::fmod(s.y - BED_Y - 0.08f * simTime + 800.0f, 6.0f);
         glVertex3f(s.x + 0.2f * std::sin(0.3f * simTime + s.z), y, s.z);
     }
     glEnd();
@@ -1258,8 +1284,10 @@ int main(int argc, char** argv) {
     std::mt19937 starRng(3);
     std::uniform_real_distribution<float> U(-1, 1);
     for (int i = 0; i < 700; i++) {
-        // 장면 둘레 상자 안에 흩어 둔다(렌더링 때 천천히 가라앉고 바닥에서 다시 시작)
-        bgStars.push_back(V3(U(starRng) * 32 + 6, BED_Y + (U(starRng) + 1) * 4, U(starRng) * 16));
+        V3 p(U(starRng), std::fabs(U(starRng)) * 0.8f + 0.05f, U(starRng));
+        bgStars.push_back(p * (100.0f / len(p)));
+        // 바다 부유물: 출구 너머 바다 상자 안(렌더링 때 천천히 가라앉고 바닥에서 다시 시작)
+        seaSnow.push_back(V3(SEA_X0 + 9 + U(starRng) * 11, BED_Y + (U(starRng) + 1) * 3, U(starRng) * 9));
     }
 
     resetShow();
