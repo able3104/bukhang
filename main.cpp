@@ -106,6 +106,11 @@ struct Drone {
     float t0 = 0, dur = 1;// 집결 비행 시작 시각 · 걸리는 시간
     float phase = 0;      // 프로펠러 · 반짝임 위상
     float size = 1;       // 빛 번짐 크기 배율
+    // 소용돌이 집결(부캉이 드론): 회오리 고리 위 자리 · 나선 시작 시각 · 걸리는 시간
+    float phi0 = 0, ringR = 0, ringY = 0;
+    float tS = 0, sDur = 1;
+    bool captured = false;  // 나선 시작 때 (고리 위치 − 목표) 오프셋을 한 번 잡아 둔다
+    V3 off0;
 };
 
 std::vector<Drone> drones;
@@ -252,6 +257,41 @@ V3 sharkPoint(V3 off) {
     return P + side * off.y + V3(0, off.z, 0);
 }
 
+// ───────────── 소용돌이 집결 ─────────────
+// 회오리 축: 부캉이가 형상을 갖추는 자리의 몸 중심 위 수직선
+const V3 VORTEX_C(-6.5f - 4.0f * 0.45f, -0.55f, 0);
+const float VORTEX_W = 2.2f;   // 회오리 회전 속도(rad/s)
+
+V3 ringPoint(const Drone& d, float t) {
+    float a = d.phi0 + VORTEX_W * t;
+    return V3(VORTEX_C.x + d.ringR * std::cos(a), d.ringY, VORTEX_C.z + d.ringR * std::sin(a));
+}
+
+// 3차 Hermite: 0 → total 로 가되 시작 각속도 w0 · 끝 각속도 0 (돌던 속도를 이어받아 멈춘다)
+float hermiteAngle(float u, float total, float w0dur) {
+    float u2 = u * u, u3 = u2 * u;
+    return total * (3 * u2 - 2 * u3) + w0dur * (u - 2 * u2 + u3);
+}
+
+// 수직축 기준 회전
+V3 rotY(V3 v, float a) {
+    float c = std::cos(a), s = std::sin(a);
+    return V3(c * v.x - s * v.z, v.y, s * v.x + c * v.z);
+}
+
+V3 sharkDronePos(Drone& d, V3 target) {
+    if (simTime < d.tS) {
+        // ① 흩어진 자리 → 도는 회오리 고리 위 자리로 선형 보간
+        return lerp(d.start, ringPoint(d, simTime), smooth((simTime - d.t0) / d.dur));
+    }
+    // ② 나선 하강: (고리 위치 − 목표) 오프셋을 돌리면서 줄여 목표에 닿는다
+    if (!d.captured) { d.off0 = ringPoint(d, d.tS) - target; d.captured = true; }
+    float u = clamp01((simTime - d.tS) / d.sDur);
+    float ang = hermiteAngle(u, 2 * PI, VORTEX_W * d.sDur);   // 한 바퀴 더 돌며 내려앉는다
+    float shrink = 1 - smooth(u);
+    return target + rotY(d.off0, ang) * shrink;
+}
+
 // ───────────── 장면 구성 ─────────────
 struct Scene { float t; const char* name; };
 const Scene SCENES[] = {
@@ -285,18 +325,28 @@ void resetShow() {
             drones.push_back(d);
         }
 
-    // 부캉이 드론: 높은 공중에 흩어져 있다가 내려와 상어 형상을 이룬다
+    // 부캉이 드론: 높은 공중에 흩어져 있다가 ① 회오리(깔때기)로 모여 돌고
+    //            ② 머리부터 꼬리 순서로 나선을 그리며 상어 형상으로 빨려 들어간다
     resetSwim();
     updateSpine();
+    int idx = 0;
     for (auto& p : buildSharkShape()) {
         Drone d;
         d.role = R_SHARK;
         d.off = p.off;
         d.led = p.c;
-        d.start = V3(rnd(-10, -3), rnd(2.0f, 4.0f), rnd(-1.3f, 1.3f));
+        d.start = V3(rnd(-11, -4), rnd(2.0f, 4.0f), rnd(-1.5f, 1.5f));
         d.pos = d.start;
-        d.t0 = 4.5f + rnd(0, 1.5f);
-        d.dur = 3.8f;
+        d.t0 = 3.0f + rnd(0, 1.0f);      // 회오리로 모이기 시작(6초 전에 고리에 도착)
+        d.dur = 2.0f;
+        // 회오리 자리: 나선 팔 3개에 나눠 싣고, 높을수록 넓고(깔때기) 더 비틀린다
+        float h = rnd(0, 1.0f);
+        int arm = idx++ % 3;
+        d.phi0 = arm * 2 * PI / 3 + 3.6f * h + rnd(-0.12f, 0.12f);
+        d.ringY = VORTEX_C.y + 0.9f + 1.5f * h;
+        d.ringR = 0.8f + 1.3f * h + rnd(-0.06f, 0.06f);
+        d.tS = 6.3f + 2.2f * (p.off.x / SHARK_L) + rnd(0, 0.35f);   // 머리부터 차례로 내려앉는다
+        d.sDur = 2.6f;
         d.phase = rnd(0, 2 * PI);
         drones.push_back(d);
     }
@@ -341,8 +391,7 @@ void updateDrones() {
             d.size = 1 + ready * (0.45f * r.prox + 0.25f * r.wave);
             d.led = mixCol(C_LINE, C_REACT, ready * 0.85f * r.prox);
         } else {
-            V3 target = sharkPoint(d.off);
-            d.pos = lerp(d.start, target, e);   // 선형 보간: 시작 위치 → (움직이는) 목표 위치
+            d.pos = sharkDronePos(d, sharkPoint(d.off));   // 회오리 → 나선 하강 → (움직이는) 형상 자리
             // 힘을 낼수록 몸 전체가 밝아진다(돌진 때 가장 밝게)
             d.bright = on * (0.72f + 0.10f * std::sin(3.0f * simTime + d.phase) + 0.25f * effort);
         }
