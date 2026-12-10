@@ -102,6 +102,11 @@ const float S2_APPEAR = 31.0f;     // 씬 2: 부캉이가 회오리로 다시 �
 const float S2_GO = 40.5f;         // 씬 2: 전진 시작
 const float S2_VANISH = 55.0f;     // 씬 2: 사라지는 회오리 시작
 const float S2_CHEER = 47.0f;      // 씬 2: 관람객 환호(휴대폰 불빛) 시작
+const float S2_CHEER_END = 54.3f;  // 씬 2: 환호 끝(부캉이가 사라지기 직전)
+const float S2_BREACH = 50.6f;     // 씬 2: 부캉이가 관람객 앞에서 물 위로 뛰어오름(화답)
+const float BREACH_D = 2.0f;       // 뛰어오르기 길이(초)
+const float BREACH_H = 2.6f;       // 뛰어오르는 높이
+const float S2_STICK = 48.3f;      // 씬 2: 휴대폰 불빛이 응원봉처럼 부캉이 색으로 맞춰짐
 const float S2_X0 = -7.0f;         // 씬 2: 부캉이가 다시 나타나는 자리(머리 x)
 const float S3_T = 60.0f;          // 씬 3 시작
 const float S3_APPEAR = 61.0f;     // 씬 3: 부캉이가 회오리로 다시 모이기 시작
@@ -132,7 +137,7 @@ float effort = 0;        // 현재 힘 e
 
 // ───────────── 드론 ─────────────
 enum Role { R_LINE, R_SHARK, R_CROWD, R_WEED, R_CORAL, R_FISH, R_BUBBLE };   // R_WEED 부터는 바닷속 배경
-enum Part { P_BODY, P_HEAD, P_PHONE };
+enum Part { P_BODY, P_HEAD, P_PHONE, P_ARM };
 
 struct Drone {
     Role role;
@@ -282,6 +287,11 @@ void updateSpine() {
     mean /= SPINE_N + 1;
     float bob = 0.12f * std::sin(swimPhase * 0.5f);   // 꼬리 박자의 절반으로 위아래로 출렁인다
     for (int i = 0; i <= SPINE_N; i++) spineP[i] = V3(headX + x[i], SHARK_Y + bob, z[i] - mean);
+    // 씬 2 화답 — 뛰어오르기(브리칭): 머리부터 포물선을 그리고, 몸은 조금씩 늦게 같은 길을 따라간다
+    for (int i = 0; i <= SPINE_N; i++) {
+        float tau = (simTime - S2_BREACH - 0.55f * i / SPINE_N) / BREACH_D;
+        if (tau > 0 && tau < 1) spineP[i].y += BREACH_H * std::sin(PI * tau);
+    }
     for (int i = 0; i <= SPINE_N; i++) {
         int a = max(0, i - 1), b = min(SPINE_N, i + 1);
         spineT[i] = norm(spineP[b] - spineP[a]);
@@ -366,6 +376,7 @@ const Scene SCENES[] = {
 // 사람 국소 좌표: x 오른쪽 · y 위 · z 뒤(사람은 −z 쪽 수로를 내려다본다), 원점 = 목 밑
 const Col C_CROWD{1.00f, 0.84f, 0.62f};    // 관람객: 따뜻한 흰빛
 const Col C_PHONE{0.92f, 0.96f, 1.00f};    // 휴대폰 화면 불빛
+const Col C_STICK{0.30f, 0.55f, 1.00f};    // 응원봉 불빛(부캉이 등 색)
 const float CROWD_Z = CH_HALF + 1.4f;      // 난간 줄(수로 바깥, 카메라 쪽)
 const float CROWD_Y = 0.95f;               // 목 높이(난간 위 상공)
 
@@ -378,7 +389,7 @@ struct Person {
 };
 std::vector<Person> crowd;
 
-struct LocalPt { V3 p; Part part; };
+struct LocalPt { V3 p; Part part; float k = 0; };   // k: 팔에서 어깨(0) → 손(1) 위치
 
 std::vector<LocalPt> buildPersonShape(bool phone) {
     std::vector<LocalPt> pts;
@@ -404,21 +415,46 @@ std::vector<LocalPt> buildPersonShape(bool phone) {
             float lean = -0.28f * (RY[k] + 0.93f);
             pts.push_back({V3(x, RY[k], lean + bulge), P_BODY});
         }
-    // 팔: 어깨에서 난간 위 손까지(난간에 팔을 걸친 자세)
+    // 팔: 어깨에서 난간 위 손까지(난간에 팔을 걸친 자세). 환호하면 어깨를 축으로 번쩍 든다(계층: 사람 → 팔)
     for (int side = -1; side <= 1; side += 2)
-        for (int i = 1; i <= 4; i++) {
-            V3 p = lerp(V3(side * 0.46f, -0.04f, -0.02f), V3(side * 0.30f, -0.55f, -0.55f), i / 4.0f);
-            pts.push_back({p, P_BODY});
-        }
-    if (phone) pts.push_back({V3(0.30f, -0.52f, -0.58f), P_PHONE});   // 오른손 휴대폰(평소엔 꺼짐)
+        for (int i = 1; i <= 8; i++) pts.push_back({V3((float)side, 0, 0), P_ARM, i / 8.0f});
+    if (phone) pts.push_back({V3(1, 0, 0), P_PHONE, 1.0f});   // 오른손 휴대폰(평소엔 꺼짐)
     return pts;
 }
 
+// 환호 세기: 47초부터 신나고(0.6), 부캉이가 뛰어오르면 최고조(1)
+float cheerLevel(float t) {
+    float on = smooth((t - S2_CHEER) / 0.8f) * (1 - smooth((t - S2_CHEER_END) / 1.0f));
+    float boost = smooth((t - S2_BREACH - 0.5f) / 0.4f) * (1 - smooth((t - S2_BREACH - 3.2f) / 1.0f));
+    return on * (0.6f + 0.4f * boost);
+}
+
+// 팔 들기(만세): 사람마다 조금씩 늦게
+float armUp(const Person& P, float t) {
+    return smooth((t - S2_CHEER - 0.06f * P.phase) / 0.5f) * (1 - smooth((t - S2_CHEER_END - 0.2f) / 0.8f));
+}
+
+// 팔 위 점(국소): 어깨 S → 손. 내리면 난간 위 손, 들면 머리 위로 뻗어 좌우로 흔든다
+V3 armPoint(const Person& P, float side, float k, float t) {
+    V3 S(side * 0.46f, -0.04f, -0.02f);
+    V3 down(side * 0.30f, -0.55f, -0.55f);
+    float wave = 0.16f * std::sin(6.5f * t + P.phase + side);
+    V3 up(side * 0.36f + wave, 0.78f, -0.10f);
+    V3 H = lerp(down, up, armUp(P, t));
+    V3 mid = lerp(S, H, 0.5f) + V3(side * 0.10f, 0, 0) * armUp(P, t);   // 팔꿈치가 바깥으로 살짝
+    return k < 0.5f ? lerp(S, mid, k * 2) : lerp(mid, H, k * 2 - 1);
+}
+
 // 사람 국소 좌표 → 월드: 머리는 목 기준으로 숙이고(pitch) 고개를 돌린다(yaw), 몸은 고개의 30 %만 돈다
-V3 personPoint(const Person& P, V3 p, Part part, float t) {
-    float raise = smooth((t - S2_CHEER) / 0.8f) * (1 - smooth((t - S2_CHEER - 5.0f) / 1.0f));
-    if (part == P_PHONE)   // 휴대폰: 손 → 얼굴 앞 위로 들어 올린다
-        p = lerp(p, V3(0.24f, 0.36f, -0.42f), raise);
+V3 personPoint(const Person& P, V3 p, Part part, float t, float k = 0) {
+    if (part == P_ARM) p = armPoint(P, p.x, k, t);
+    if (part == P_PHONE) p = armPoint(P, 1, 1, t) + V3(0, 0.07f, 0);   // 휴대폰: 오른손에 쥐고 같이 흔든다
+    // 점프: 통통 뛰어오르고, 착지할 때 살짝 눌린다(스쿼시)
+    float c = cheerLevel(t);
+    float h = std::fabs(std::sin(2 * PI * 0.85f * t + P.phase));
+    float jump = c * (0.10f + 0.30f * clamp01((c - 0.6f) / 0.4f)) * h;
+    float squash = c * 0.12f * std::pow(1 - h, 4.0f);
+    p = V3(p.x * (1 + 0.5f * squash), p.y * (1 - squash), p.z);
     float yawBody = 0.3f * P.yaw;
     if (part == P_HEAD) {
         V3 q = p - V3(0, 0.07f, 0);
@@ -428,8 +464,7 @@ V3 personPoint(const Person& P, V3 p, Part part, float t) {
     }
     p = rotY(p, -yawBody) * P.scale;
     float breath = 0.015f * std::sin(1.4f * t + P.phase);
-    float cheer = 0.07f * raise * std::fabs(std::sin(5.0f * t + P.phase));   // 환호 — 들썩인다
-    return P.base + p + V3(0, breath + cheer, 0);
+    return P.base + p + V3(0, breath + jump * P.scale, 0);
 }
 
 void buildCrowd() {
@@ -441,7 +476,7 @@ void buildCrowd() {
         P.scale = SC[i];
         P.base = V3(XS[i] + rnd(-0.2f, 0.2f), CROWD_Y - (1 - SC[i]) * 0.9f, CROWD_Z + rnd(-0.15f, 0.15f));
         P.phase = rnd(0, 2 * PI);
-        P.phone = (i == 1 || i == 3 || i == 5);
+        P.phone = (i != 3);   // 아이 빼고 모두 휴대폰(응원봉)
         crowd.push_back(P);
         for (auto& lp : buildPersonShape(P.phone)) {
             Drone d;
@@ -449,6 +484,7 @@ void buildCrowd() {
             d.pid = i;
             d.part = lp.part;
             d.off = lp.p;
+            d.ringR = lp.k;   // 팔 위 위치
             d.led = lp.part == P_PHONE ? C_PHONE : C_CROWD;
             // 하늘 위에서 한 사람씩 차례로 내려와 자리를 잡는다
             d.start = P.base + V3(rnd(-1.2f, 1.2f), rnd(3.5f, 5.5f), rnd(-0.8f, 1.5f));
@@ -830,19 +866,25 @@ void updateDrones(float dt) {
         } else if (d.role == R_CROWD) {
             // 관람객: 하늘 → 자기 자리로 선형 보간(자리는 고개 돌림 · 숨쉬기로 조금씩 움직인다)
             const Person& P = crowd[d.pid];
-            d.pos = lerp(d.start, personPoint(P, d.off, d.part, simTime), e);
+            d.pos = lerp(d.start, personPoint(P, d.off, d.part, simTime, d.ringR), e);
             // 씬 3: 한 사람씩 하늘로 떠나며 꺼진다(자리 → 하늘로 선형 보간)
             float leave = smooth((simTime - (S3_T + 0.3f + 0.35f * d.pid)) / 2.5f);
             if (leave > 0) d.pos = lerp(d.pos, d.pos + V3(0, 4.5f, 1.0f), leave);
             if (d.part == P_PHONE) {
-                // 휴대폰: 들어 올린 동안만 켜지고, 가끔 사진 찍듯 번쩍인다
-                float raise = smooth((simTime - S2_CHEER - 0.3f) / 0.6f) * (1 - smooth((simTime - S2_CHEER - 5.0f) / 1.0f));
+                // 휴대폰: 들어 올린 동안 켜진다. 처음엔 사진 찍듯 흰빛으로 번쩍이다가
+                // 응원봉처럼 모두 부캉이 색(파랑)으로 바뀌어 같은 박자로 깜빡인다(왼쪽 → 오른쪽으로 살짝 늦게)
+                float raise = armUp(P, simTime);
                 float flash = std::pow(std::max(0.0f, std::sin(2.3f * simTime + d.phase)), 40.0f);
-                d.bright = raise * (0.55f + 0.45f * flash);
-                d.size = 0.8f + 1.4f * flash * raise;
+                float stick = smooth((simTime - S2_STICK) / 0.8f);
+                float beat = std::pow(0.5f + 0.5f * std::cos(2 * PI * 1.7f * simTime - 0.5f * P.base.x), 3.0f);
+                float burst = std::exp(-std::pow((simTime - (S2_BREACH + BREACH_D * 0.5f)) / 0.25f, 2.0f));   // 뛰어오른 순간 다 같이 찰칵
+                d.led = mixCol(mixCol(C_PHONE, C_STICK, stick), C_PHONE, burst);
+                d.bright = raise * std::min(1.0f, (1 - stick) * (0.55f + 0.45f * flash) + stick * (0.55f + 0.45f * beat) + burst);
+                d.size = 0.8f + raise * ((1 - stick) * 1.4f * flash + stick * (1.2f + 1.6f * beat) + 1.6f * burst);
             } else {
                 // 머리는 또렷하게, 몸은 허리로 갈수록 흐려져 상반신 실루엣이 된다
                 d.bright = on * (d.part == P_HEAD ? 0.50f : 0.38f * (1 - 0.65f * clamp01(-d.off.y / 0.93f)));   // 부캉이가 돋보이게 은은하게
+                if (d.part == P_ARM) d.bright = on * (0.40f + 0.35f * armUp(P, simTime));   // 든 팔은 또렷하게
                 d.size = 0.7f;
             }
             d.bright *= 1 - leave;
