@@ -1339,6 +1339,7 @@ void followCamera(float a) {
 }
 
 void takeShots() {
+    showHelp = false;   // 저장 화면에는 조작 설명을 넣지 않는다
     for (float t : shotTimes) {
         seek(t);
         followCamera(1.0f);
