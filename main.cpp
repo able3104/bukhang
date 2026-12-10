@@ -1,0 +1,678 @@
+// 3차원 드론 시뮬레이션 — 「드론 군집 기반 부산 흑상어 '부캉이'의 바다 귀환」
+// 씬 1: 좁은 수로에서 유영하는 부캉이
+//   - 수로 경계: 드론(광원)이 양옆으로 일렬로 늘어서서 좁은 수로를 만든다
+//   - 부캉이: 별도의 드론 무리가 상어의 입체 형상(상대 좌표 오프셋)을 이루고,
+//            θ(s) = A·sin(ωt − k·s) 파동으로 작은 진폭의 조심스러운 유영을 한다
+// 표현: 드론 한 대 = 광원 하나(빛 번짐 빌보드, 가산 블렌딩) · 바닥은 퐁 반사 셰이더(GLSL)
+#include <windows.h>
+#include <GL/glew.h>       // GLEW 는 gl.h 보다 먼저 포함해야 한다
+#include <GL/freeglut.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <string>
+#include <vector>
+using namespace std;
+
+// ───────────── 셰이더 함수 불러오기 (GLEW) ─────────────
+// 창(OpenGL 컨텍스트)을 만든 뒤 glewInit() 을 한 번 부르면 glCreateShader 등 2.0 이상 함수를 바로 쓸 수 있다
+void loadGL() {
+    GLenum err = glewInit();
+    if (err != GLEW_OK) {
+        std::printf("GLEW 초기화 실패: %s\n", (const char*)glewGetErrorString(err));
+        std::exit(1);
+    }
+    if (!GLEW_VERSION_2_0) {
+        std::printf("이 그래픽 드라이버는 OpenGL 2.0(GLSL 셰이더)을 지원하지 않음\n");
+        std::exit(1);
+    }
+    std::printf("GLEW %s · OpenGL %s\n", (const char*)glewGetString(GLEW_VERSION), (const char*)glGetString(GL_VERSION));
+}
+
+// ───────────── 벡터 · 보간 ─────────────
+struct V3 {
+    float x = 0, y = 0, z = 0;
+    V3() {}
+    V3(float a, float b, float c) : x(a), y(b), z(c) {}
+};
+V3 operator+(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+V3 operator-(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+V3 operator*(V3 a, float s) { return {a.x * s, a.y * s, a.z * s}; }
+float len(V3 a) { return std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z); }
+V3 norm(V3 a) { float l = len(a); return l > 1e-6f ? a * (1 / l) : V3(1, 0, 0); }
+
+struct Col { float r = 1, g = 1, b = 1; };
+
+const float PI = 3.14159265f;
+float clamp01(float u) { return u < 0 ? 0 : (u > 1 ? 1 : u); }
+// 이징 3u² − 2u³ : 출발과 도착을 부드럽게
+float smooth(float u) { u = clamp01(u); return u * u * (3 - 2 * u); }
+V3 lerp(V3 a, V3 b, float t) { return a + (b - a) * t; }
+
+// ───────────── 장면 상수 ─────────────
+const float CH_LEN = 26.0f;        // 수로 길이 (x: −13 ~ 13)
+const float CH_HALF = 1.6f;        // 수로 반폭 (z: −1.6 ~ 1.6) — 좁은 수로
+const float BED_Y = -1.5f;         // 바닥 높이(예전 수로 바닥 높이)
+const float LINE_Y = 0.45f;        // 경계 드론 높이
+const float LINE_GAP = 0.5f;       // 경계 드론 간격
+const float SHARK_Y = -0.55f;      // 부캉이 척추 높이(수면 아래, 등지느러미만 수면 위로)
+const float SHARK_L = 4.0f;        // 부캉이 몸길이(머리 끝 ~ 꼬리지느러미 끝)
+
+// 씬 1 유영 파동 매개변수: 좁은 수로라 진폭을 작게 제한한다
+float waveA = 0.50f;               // 진폭 A (라디안, 꼬리 쪽 최대 굽힘각) — 크게 휘며 헤엄친다
+float waveW = 2 * PI * 0.95f;      // 각진동수 ω (초당 0.95번 꼬리를 친다)
+float waveK = 2 * PI / 3.6f;       // 파수 k (파장 3.6 — 몸길이에 파동이 약 한 번)
+
+// ───────────── 드론 ─────────────
+enum Role { R_LINE, R_SHARK };
+
+struct Drone {
+    Role role;
+    V3 pos, start;        // 현재 위치 · 이동 시작 위치
+    V3 off;               // R_LINE: 경계 위치 / R_SHARK: (s, u, v) = 척추 거리 · 옆 · 위 오프셋
+    Col led;              // LED 색
+    float bright = 0;     // 현재 LED 밝기
+    float t0 = 0, dur = 1;// 집결 비행 시작 시각 · 걸리는 시간
+    float phase = 0;      // 프로펠러 · 반짝임 위상
+};
+
+std::vector<Drone> drones;
+float simTime = 0, speed = 1;
+bool paused = false, follow = true;
+std::mt19937 rng;
+float rnd(float a, float b) { return std::uniform_real_distribution<float>(a, b)(rng); }
+
+// ───────────── 부캉이 형상 데이터 (상대 좌표 오프셋) ─────────────
+// 몸통 단면 반지름: 둥근 주둥이 → 0.3 지점에서 가장 굵고 → 꼬리자루로 가늘어진다
+const float BODY_END = 3.0f;       // 꼬리자루(여기부터 꼬리지느러미)
+const float RW = 0.42f, RH = 0.36f;// 최대 반폭 · 반높이
+float bodyProfile(float s) {
+    float x = clamp01(s / BODY_END);
+    if (x < 0.3f) return std::sqrt(x / 0.3f) * 0.92f + 0.08f * (x / 0.3f);
+    return 1 - 0.82f * std::pow((x - 0.3f) / 0.7f, 1.4f);
+}
+
+const Col C_BACK{0.22f, 0.42f, 0.95f};   // 등: 짙은 청색
+const Col C_BELLY{0.80f, 0.88f, 1.00f};  // 배: 흰빛
+const Col C_FIN{0.15f, 0.30f, 0.85f};    // 지느러미
+const Col C_TIP{0.05f, 0.07f, 0.20f};    // 흑상어 지느러미 끝(검은 끝 — 아주 어둡게)
+const Col C_EYE{1.0f, 1.0f, 1.0f};
+const Col C_LINE{1.0f, 0.78f, 0.42f};    // 수로 경계: 따뜻한 가로등 빛
+
+struct SharkPt { V3 off; Col c; };
+
+std::vector<SharkPt> buildSharkShape() {
+    std::vector<SharkPt> pts;
+    auto add = [&](float s, float u, float v, Col c) { pts.push_back({V3(s, u, v), c}); };
+
+    // 몸통: 척추를 따라 단면 타원 고리를 놓는다(둘레 0.26 마다 한 대)
+    const int STATIONS = 15;
+    for (int k = 0; k < STATIONS; k++) {
+        float s = 0.10f + k * (BODY_END - 0.10f) / (STATIONS - 1);
+        float p = bodyProfile(s);
+        float rw = RW * p, rh = RH * p * (s < 0.6f ? 0.85f : 1.0f);   // 머리는 조금 납작
+        float circ = PI * (rw + rh);
+        int n = max(3, (int)std::round(circ / 0.26f));
+        if (k == 0) n = 1;                                               // 주둥이 끝은 한 대
+        for (int i = 0; i < n; i++) {
+            float a = 2 * PI * (i + 0.5f * (k % 2)) / n + PI / 2;        // 고리마다 엇갈려 배치
+            if (n == 1) a = 0;
+            float u = rw * std::cos(a), v = rh * std::sin(a);
+            if (n == 1) { u = 0; v = 0; }
+            add(s, u, v, v > -0.05f * p ? C_BACK : C_BELLY);
+        }
+    }
+    float top = RH * bodyProfile(1.3f);
+    // 제1등지느러미: 뒤로 젖혀진 삼각형 — 꼭짓점이 수면 위로 나온다
+    {
+        V3 a(1.05f, 0, top), apex(1.62f, 0, top + 0.62f), b(1.85f, 0, top - 0.02f);
+        for (int i = 1; i <= 3; i++) { V3 p = lerp(a, apex, i / 4.0f); add(p.x, 0, p.z, C_FIN); }
+        add(apex.x, 0, apex.z, C_TIP);
+        for (int i = 1; i <= 2; i++) { V3 p = lerp(apex, b, i / 3.0f); add(p.x, 0, p.z, i == 1 ? C_TIP : C_FIN); }
+        add(1.45f, 0, top + 0.22f, C_FIN);
+    }
+    // 제2등지느러미(작게)
+    add(2.45f, 0, RH * bodyProfile(2.45f) + 0.16f, C_TIP);
+    // 가슴지느러미: 좌우로 아래·뒤쪽을 향해 뻗는다
+    for (int side = -1; side <= 1; side += 2) {
+        float r0 = RW * bodyProfile(1.0f);
+        add(1.05f, side * (r0 + 0.22f), -0.20f, C_FIN);
+        add(1.25f, side * (r0 + 0.45f), -0.30f, C_FIN);
+        add(1.45f, side * (r0 + 0.66f), -0.40f, C_TIP);
+        add(1.38f, side * (r0 + 0.25f), -0.28f, C_FIN);
+    }
+    // 배지느러미(작게)
+    for (int side = -1; side <= 1; side += 2) add(2.3f, side * 0.22f, -0.26f, C_FIN);
+    // 꼬리지느러미: 위 엽이 크고 아래 엽이 작은 상어 꼬리
+    {
+        V3 root(3.0f, 0, 0.02f), upTip(3.9f, 0, 0.88f), loTip(3.6f, 0, -0.48f), notch(3.55f, 0, 0.08f);
+        for (int i = 1; i <= 4; i++) { V3 p = lerp(root + V3(0, 0, 0.08f), upTip, i / 4.0f); add(p.x, 0, p.z, i == 4 ? C_TIP : C_FIN); }
+        for (int i = 1; i <= 2; i++) { V3 p = lerp(upTip, notch, i / 3.0f); add(p.x, 0, p.z, C_FIN); }
+        add(notch.x, 0, notch.z, C_FIN);
+        for (int i = 1; i <= 2; i++) { V3 p = lerp(root - V3(0, 0, 0.06f), loTip, i / 2.0f); add(p.x, 0, p.z, i == 2 ? C_TIP : C_FIN); }
+        add(3.45f, 0, -0.18f, C_FIN);
+    }
+    // 눈
+    for (int side = -1; side <= 1; side += 2) add(0.42f, side * RW * bodyProfile(0.42f) * 0.98f, 0.06f, C_EYE);
+    return pts;
+}
+
+// ───────────── 부캉이 유영 파동 (척추 운동학) ─────────────
+// 척추를 머리(s=0)부터 꼬리(s=L)까지 잘게 나누고, 각 마디의 굽힘각
+//   θ(s) = A · env(s) · sin(ωt − k·s)   (env: 머리는 거의 안 흔들리고 꼬리로 갈수록 커짐)
+// 을 머리 쪽부터 차례로 적분해 척추 곡선을 만든다. 평균 옆 변위를 빼서 머리도 살짝 흔들리게 한다.
+const int SPINE_N = 80;
+V3 spineP[SPINE_N + 1], spineT[SPINE_N + 1];   // 척추 위치 · 꼬리 방향 접선
+float headX = -6;
+
+float sharkHeadX(float t) {
+    // 10초까지 제자리에서 형상을 갖추고, 이후 천천히 전진(조심스럽게 — 초속 0.32)
+    const float x0 = -6.5f, v = 0.45f, t1 = 10.0f, ramp = 3.0f;
+    if (t < t1) return x0;
+    float d = t - t1;
+    return x0 + v * (d < ramp ? d * d / (2 * ramp) : d - ramp / 2);
+}
+
+void updateSpine(float t) {
+    headX = sharkHeadX(t);
+    float ds = SHARK_L / SPINE_N;
+    float z[SPINE_N + 1], x[SPINE_N + 1], theta[SPINE_N + 1];
+    for (int i = 0; i <= SPINE_N; i++) {
+        float s = i * ds;
+        float env = 0.30f + 0.70f * (s / SHARK_L);   // 머리부터 몸 전체가 함께 휜다
+        theta[i] = waveA * env * std::sin(waveW * t - waveK * s);
+    }
+    x[0] = 0; z[0] = 0;
+    for (int i = 1; i <= SPINE_N; i++) {
+        float th = 0.5f * (theta[i - 1] + theta[i]);
+        x[i] = x[i - 1] - ds * std::cos(th);   // 꼬리는 −x 쪽
+        z[i] = z[i - 1] + ds * std::sin(th);
+    }
+    float mean = 0;
+    for (int i = 0; i <= SPINE_N; i++) mean += z[i];
+    mean /= SPINE_N + 1;
+    float bob = 0.12f * std::sin(waveW * 0.5f * t);   // 위아래로도 크게 출렁인다
+    for (int i = 0; i <= SPINE_N; i++) spineP[i] = V3(headX + x[i], SHARK_Y + bob, z[i] - mean);
+    for (int i = 0; i <= SPINE_N; i++) {
+        int a = max(0, i - 1), b = min(SPINE_N, i + 1);
+        spineT[i] = norm(spineP[b] - spineP[a]);
+    }
+}
+
+// 오프셋 (s, u, v) → 월드 좌표
+V3 sharkPoint(V3 off) {
+    float f = clamp01(off.x / SHARK_L) * SPINE_N;
+    int i = min((int)f, SPINE_N - 1);
+    float w = f - i;
+    V3 P = lerp(spineP[i], spineP[i + 1], w);
+    V3 T = norm(lerp(spineT[i], spineT[i + 1], w));
+    V3 side(T.z, 0, -T.x);                        // 수평면에서 접선에 수직
+    return P + side * off.y + V3(0, off.z, 0);
+}
+
+// ───────────── 장면 구성 ─────────────
+struct Scene { float t; const char* name; };
+const Scene SCENES[] = {
+    {0.0f,  "씬 1 — 좁은 수로에서 유영하는 부캉이"},
+    {45.0f, "씬 2 — 부캉이를 보러 온 사람들 (준비 중)"},
+};
+const int SCENE_COUNT = sizeof(SCENES) / sizeof(SCENES[0]);
+const int SCENE_TOTAL = 4;
+int curScene = -1;
+
+void resetShow() {
+    rng.seed(11);
+    simTime = 0;
+    curScene = -1;
+    drones.clear();
+
+    // 수로 경계 드론: 양옆 일렬. 수로 밖 지상(대기 위치)에서 한쪽 끝부터 차례로 이륙해 제자리로 간다
+    int perSide = (int)(CH_LEN / LINE_GAP) + 1;
+    for (int side = -1; side <= 1; side += 2)
+        for (int i = 0; i < perSide; i++) {
+            Drone d;
+            d.role = R_LINE;
+            float x = -CH_LEN / 2 + i * LINE_GAP;
+            d.off = V3(x, LINE_Y, side * (CH_HALF + 0.05f));
+            d.start = V3(x, BED_Y + 0.05f, side * (CH_HALF + 2.2f));   // 바닥에서 이륙
+            d.pos = d.start;
+            d.led = C_LINE;
+            d.t0 = 0.5f + i * 0.09f;   // 줄을 따라 차례로
+            d.dur = 2.6f;
+            d.phase = rnd(0, 2 * PI);
+            drones.push_back(d);
+        }
+
+    // 부캉이 드론: 높은 공중에 흩어져 있다가 내려와 상어 형상을 이룬다
+    updateSpine(0);
+    for (auto& p : buildSharkShape()) {
+        Drone d;
+        d.role = R_SHARK;
+        d.off = p.off;
+        d.led = p.c;
+        d.start = V3(rnd(-10, -3), rnd(2.0f, 4.0f), rnd(-1.3f, 1.3f));
+        d.pos = d.start;
+        d.t0 = 4.5f + rnd(0, 1.5f);
+        d.dur = 3.8f;
+        d.phase = rnd(0, 2 * PI);
+        drones.push_back(d);
+    }
+}
+
+void updateDrones() {
+    updateSpine(simTime);
+    for (auto& d : drones) {
+        V3 target = d.role == R_LINE ? d.off : sharkPoint(d.off);
+        float u = (simTime - d.t0) / d.dur;
+        float e = smooth(u);
+        // 선형 보간: 시작 위치 → (움직이는) 목표 위치
+        d.pos = lerp(d.start, target, e);
+        float on = clamp01((simTime - d.t0) / (d.dur * 0.6f));
+        if (d.role == R_LINE) {
+            // 경계 드론: 줄을 따라 천천히 흐르는 은은한 빛 물결
+            float ripple = 0.80f + 0.20f * std::sin(1.2f * simTime - 0.55f * d.off.x);
+            d.bright = on * ripple;
+        } else {
+            d.bright = on * (0.85f + 0.15f * std::sin(3.0f * simTime + d.phase));
+        }
+    }
+}
+
+void processScenes() {
+    int sc = 0;
+    for (int i = 0; i < SCENE_COUNT; i++)
+        if (simTime >= SCENES[i].t) sc = i;
+    if (sc != curScene) {
+        curScene = sc;
+        std::printf("[%5.1f초] %s\n", simTime, SCENES[sc].name);
+    }
+}
+
+void step(float dt) {
+    simTime += dt;
+    processScenes();
+    updateDrones();
+}
+
+void seek(float t) {
+    resetShow();
+    while (simTime < t) step(1.0f / 60);
+}
+
+// ───────────── 카메라 ─────────────
+float camYaw = 0.45f, camPitch = 0.62f, camDist = 8.5f;
+V3 camCenter(-5, -0.2f, 0);
+int lastX = 0, lastY = 0;
+bool dragging = false;
+int winW = 1280, winH = 720;
+
+// ───────────── 퐁 반사 셰이더 ─────────────
+const char* VS = R"(
+#version 120
+varying vec3 vP;   // 눈 좌표계 위치
+varying vec3 vN;   // 눈 좌표계 법선
+varying vec4 vC;
+void main() {
+    vP = (gl_ModelViewMatrix * gl_Vertex).xyz;
+    vN = gl_NormalMatrix * gl_Normal;   // 비균일 크기 변환에도 맞는 법선 변환(역전치)
+    vC = gl_Color;
+    gl_Position = ftransform();
+}
+)";
+
+const char* FS = R"(
+#version 120
+varying vec3 vP;
+varying vec3 vN;
+varying vec4 vC;
+uniform vec3 uL0, uL0c;   // 광원 0: 달빛(방향광) — 눈 좌표계 방향 · 색
+uniform vec3 uL1, uL1c;   // 광원 1: 도시 불빛(방향광)
+uniform vec3 uAmb;        // 주변광
+uniform float uKs;        // 정반사 계수
+uniform float uShin;      // 광택 지수
+uniform float uEmit;      // 자체 발광(LED)
+vec3 phong(vec3 N, vec3 V, vec3 L, vec3 lc, vec3 c) {
+    float diff = max(dot(N, L), 0.0);
+    vec3 R = reflect(-L, N);
+    float spec = diff > 0.0 ? pow(max(dot(R, V), 0.0), uShin) : 0.0;
+    return lc * (diff * c + uKs * spec);
+}
+void main() {
+    vec3 N = normalize(vN);
+    if (!gl_FrontFacing) N = -N;
+    vec3 V = normalize(-vP);
+    vec3 c = vC.rgb;
+    vec3 col = uAmb * c
+             + phong(N, V, normalize(uL0), uL0c, c)
+             + phong(N, V, normalize(uL1), uL1c, c);
+    col = mix(col, c, uEmit);
+    gl_FragColor = vec4(col, vC.a);
+}
+)";
+
+GLuint prog;
+GLint uL0, uL0c, uL1, uL1c, uAmb, uKs, uShin, uEmit;
+
+GLuint compile(GLenum type, const char* src) {
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 1, &src, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetShaderInfoLog(s, sizeof log, nullptr, log);
+        std::printf("셰이더 컴파일 실패:\n%s\n", log);
+        std::exit(1);
+    }
+    return s;
+}
+
+void initShader() {
+    prog = glCreateProgram();
+    glAttachShader(prog, compile(GL_VERTEX_SHADER, VS));
+    glAttachShader(prog, compile(GL_FRAGMENT_SHADER, FS));
+    glLinkProgram(prog);
+    GLint ok = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetProgramInfoLog(prog, sizeof log, nullptr, log);
+        std::printf("셰이더 링크 실패:\n%s\n", log);
+        std::exit(1);
+    }
+    uL0 = glGetUniformLocation(prog, "uL0");   uL0c = glGetUniformLocation(prog, "uL0c");
+    uL1 = glGetUniformLocation(prog, "uL1");   uL1c = glGetUniformLocation(prog, "uL1c");
+    uAmb = glGetUniformLocation(prog, "uAmb"); uKs = glGetUniformLocation(prog, "uKs");
+    uShin = glGetUniformLocation(prog, "uShin"); uEmit = glGetUniformLocation(prog, "uEmit");
+}
+
+void material(float ks, float shin, float emit) {
+    glUniform1f(uKs, ks); glUniform1f(uShin, shin); glUniform1f(uEmit, emit);
+}
+
+// 월드 방향 → 눈 좌표계 방향 (현재 모델뷰 행렬의 회전 부분)
+V3 toEye(const float* m, V3 d) {
+    return V3(m[0] * d.x + m[4] * d.y + m[8] * d.z,
+              m[1] * d.x + m[5] * d.y + m[9] * d.z,
+              m[2] * d.x + m[6] * d.y + m[10] * d.z);
+}
+
+// LED 빛 번짐: 원형 그라데이션 텍스처를 붙인 빌보드(항상 카메라를 향하는 사각형)를 가산 블렌딩
+GLuint glowTex;
+V3 camRight(1, 0, 0), camUp(0, 1, 0), camEye;
+
+void buildGlowTexture() {
+    const int S = 64;
+    std::vector<unsigned char> px(S * S * 4);
+    for (int y = 0; y < S; y++)
+        for (int x = 0; x < S; x++) {
+            float dx = (x + 0.5f) / S * 2 - 1, dy = (y + 0.5f) / S * 2 - 1;
+            float r2 = dx * dx + dy * dy;
+            float a = r2 >= 1 ? 0 : std::exp(-4.5f * r2) * (1 - r2);   // 가우시안 감쇠
+            unsigned char* p = &px[(y * S + x) * 4];
+            p[0] = p[1] = p[2] = 255;
+            p[3] = (unsigned char)(a * 255);
+        }
+    glGenTextures(1, &glowTex);
+    glBindTexture(GL_TEXTURE_2D, glowTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, S, S, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+}
+
+// 드론 한 대 = 광원 하나 (큰 번짐 + 밝은 중심)
+void drawGlow() {
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, glowTex);
+    const float sizes[2] = {0.30f, 0.09f};   // 큰 번짐 · 작은 밝은 중심 (월드 단위 반지름)
+    const float gains[2] = {0.45f, 1.0f};
+    glBegin(GL_QUADS);
+    for (int pass = 0; pass < 2; pass++) {
+        V3 R = camRight * sizes[pass], U = camUp * sizes[pass];
+        for (auto& d : drones) {
+            // 카메라 바로 앞 드론은 번짐이 화면을 덮지 않도록 줄인다
+            float nearFade = clamp01((len(d.pos - camEye) - 0.4f) / 1.4f);
+            float b = d.bright * gains[pass] * nearFade;
+            if (b < 0.004f) continue;
+            glColor4f(d.led.r, d.led.g, d.led.b, b);
+            V3 c = d.pos - V3(0, 0.014f, 0);
+            V3 q0 = c - R - U, q1 = c + R - U, q2 = c + R + U, q3 = c - R + U;
+            glTexCoord2f(0, 0); glVertex3f(q0.x, q0.y, q0.z);
+            glTexCoord2f(1, 0); glVertex3f(q1.x, q1.y, q1.z);
+            glTexCoord2f(1, 1); glVertex3f(q2.x, q2.y, q2.z);
+            glTexCoord2f(0, 1); glVertex3f(q3.x, q3.y, q3.z);
+        }
+    }
+    glEnd();
+    glDisable(GL_TEXTURE_2D);
+}
+
+// ───────────── 바닥 ─────────────
+// 수로 바닥 높이(BED_Y)에 넓은 바닥을 깐다
+void drawFloor() {
+    const float X = 30, Z = 20;
+    material(0.15f, 16, 0);
+    glColor3f(0.06f, 0.08f, 0.11f);
+    glNormal3f(0, 1, 0);
+    glBegin(GL_QUADS);
+    glVertex3f(-X, BED_Y, Z); glVertex3f(X, BED_Y, Z);
+    glVertex3f(X, BED_Y, -Z); glVertex3f(-X, BED_Y, -Z);
+    glEnd();
+}
+
+// ───────────── 렌더링 ─────────────
+std::vector<V3> bgStars;
+
+void drawHud() {
+    glUseProgram(0);
+    glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity();
+    gluOrtho2D(0, winW, 0, winH);
+    glMatrixMode(GL_MODELVIEW); glPushMatrix(); glLoadIdentity();
+    glDisable(GL_DEPTH_TEST);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColor4f(0.8f, 0.85f, 0.95f, 0.9f);
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "%d/%d   %.1fs   x%.2g   A=%.2f%s%s", curScene + 1, SCENE_TOTAL, simTime, speed, waveA,
+                  follow ? "   [F]" : "", paused ? "   ||" : "");
+    glRasterPos2i(14, winH - 24);
+    glutBitmapString(GLUT_BITMAP_HELVETICA_18, (const unsigned char*)buf);
+    glPopMatrix();
+    glMatrixMode(GL_PROJECTION); glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+}
+
+void render() {
+    glClearColor(0.008f, 0.012f, 0.03f, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    // 시점 변환: 궤도 카메라(따라가기 켜면 부캉이를 따라 중심 이동)
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    gluPerspective(45, (double)winW / winH, 0.1, 300);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    V3 eye = camCenter + V3(std::cos(camPitch) * std::sin(camYaw), std::sin(camPitch), std::cos(camPitch) * std::cos(camYaw)) * camDist;
+    gluLookAt(eye.x, eye.y, eye.z, camCenter.x, camCenter.y, camCenter.z, 0, 1, 0);
+    camEye = eye;
+    float mv[16];
+    glGetFloatv(GL_MODELVIEW_MATRIX, mv);
+    camRight = V3(mv[0], mv[4], mv[8]);   // 시점 행렬의 1·2행 = 월드에서 본 카메라 오른쪽 · 위쪽
+    camUp = V3(mv[1], mv[5], mv[9]);
+
+    // 배경 별 (셰이더 없이)
+    glUseProgram(0);
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glEnable(GL_POINT_SMOOTH);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    glPointSize(1.5f);
+    glColor4f(0.7f, 0.75f, 1.0f, 0.35f);
+    glBegin(GL_POINTS);
+    for (auto& s : bgStars) glVertex3f(s.x, s.y, s.z);
+    glEnd();
+
+    // ① 바닥: 깊이 쓰기 켜고 퐁 셰이더로
+    glUseProgram(prog);
+    V3 l0 = toEye(mv, norm(V3(-0.4f, 1.0f, 0.5f)));
+    V3 l1 = toEye(mv, norm(V3(0.8f, 0.35f, -0.6f)));
+    glUniform3f(uL0, l0.x, l0.y, l0.z); glUniform3f(uL0c, 0.62f, 0.68f, 0.85f);
+    glUniform3f(uL1, l1.x, l1.y, l1.z); glUniform3f(uL1c, 0.35f, 0.25f, 0.18f);
+    glUniform3f(uAmb, 0.16f, 0.17f, 0.22f);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+    drawFloor();
+
+    // ② 드론(광원): 가산 블렌딩 — 빛이 겹칠수록 밝아진다. 깊이 쓰기는 끈다
+    glUseProgram(0);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    glDepthMask(GL_FALSE);
+    drawGlow();
+    glDepthMask(GL_TRUE);
+
+    drawHud();
+}
+
+// ───────────── 확인용 화면 저장(--shot 시각…) ─────────────
+std::vector<float> shotTimes;
+
+void saveBmp(const char* path) {
+    int w = winW, h = winH, row = (w * 3 + 3) & ~3;
+    std::vector<unsigned char> px(row * h);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadBuffer(GL_BACK);
+    glReadPixels(0, 0, w, h, GL_BGR_EXT, GL_UNSIGNED_BYTE, px.data());
+    BITMAPFILEHEADER fh{};
+    BITMAPINFOHEADER ih{};
+    fh.bfType = 0x4D42;
+    fh.bfOffBits = sizeof fh + sizeof ih;
+    fh.bfSize = fh.bfOffBits + (DWORD)px.size();
+    ih.biSize = sizeof ih; ih.biWidth = w; ih.biHeight = h;
+    ih.biPlanes = 1; ih.biBitCount = 24; ih.biSizeImage = (DWORD)px.size();
+    if (FILE* f = std::fopen(path, "wb")) {
+        std::fwrite(&fh, sizeof fh, 1, f);
+        std::fwrite(&ih, sizeof ih, 1, f);
+        std::fwrite(px.data(), 1, px.size(), f);
+        std::fclose(f);
+    }
+}
+
+void followCamera(float a) {
+    if (follow) camCenter.x += (headX - 1.6f - camCenter.x) * a;
+}
+
+void takeShots() {
+    for (float t : shotTimes) {
+        seek(t);
+        camCenter.x = headX - 1.6f;
+        render();
+        char name[64];
+        std::snprintf(name, sizeof name, "shot_%05.1f.bmp", t);
+        saveBmp(name);
+        std::printf("저장: %s\n", name);
+    }
+    std::exit(0);
+}
+
+void display() {
+    if (!shotTimes.empty()) takeShots();
+    render();
+    glutSwapBuffers();
+}
+
+void reshape(int w, int h) {
+    winW = w; winH = h > 0 ? h : 1;
+    glViewport(0, 0, winW, winH);
+}
+
+void tick(int) {
+    if (!paused) step(speed / 60.0f);
+    followCamera(0.05f);
+    glutPostRedisplay();
+    glutTimerFunc(16, tick, 0);
+}
+
+// ───────────── 입력 ─────────────
+void keyboard(unsigned char k, int, int) {
+    switch (k) {
+    case 27: std::exit(0);
+    case ' ': paused = !paused; break;
+    case 'r': case 'R': resetShow(); break;
+    case 'f': case 'F': follow = !follow; break;
+    case '+': case '=': speed = min(speed * 2, 8.0f); break;
+    case '-': case '_': speed = max(speed / 2, 0.25f); break;
+    case '[': waveA = max(waveA - 0.05f, 0.0f); break;   // 진폭 줄이기(비교 시연용)
+    case ']': waveA = min(waveA + 0.05f, 0.8f); break;   // 진폭 키우기
+    default:
+        if (k >= '1' && k <= '9' && k - '1' < SCENE_COUNT) seek(SCENES[k - '1'].t);
+    }
+}
+
+void special(int k, int, int) {
+    if (k == GLUT_KEY_LEFT) camYaw -= 0.08f;
+    if (k == GLUT_KEY_RIGHT) camYaw += 0.08f;
+    if (k == GLUT_KEY_UP) camPitch = min(camPitch + 0.05f, 1.45f);
+    if (k == GLUT_KEY_DOWN) camPitch = max(camPitch - 0.05f, -0.3f);
+}
+
+void mouse(int button, int state, int x, int y) {
+    if (button == GLUT_LEFT_BUTTON) { dragging = state == GLUT_DOWN; lastX = x; lastY = y; }
+    if (state == GLUT_DOWN && button == 3) camDist = max(camDist * 0.9f, 2.0f);
+    if (state == GLUT_DOWN && button == 4) camDist = min(camDist * 1.1f, 60.0f);
+}
+
+void motion(int x, int y) {
+    if (!dragging) return;
+    camYaw -= (x - lastX) * 0.008f;
+    camPitch = max(-0.3f, min(1.45f, camPitch + (y - lastY) * 0.006f));
+    lastX = x; lastY = y;
+}
+
+int main(int argc, char** argv) {
+    SetConsoleOutputCP(CP_UTF8);
+    glutInit(&argc, argv);
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--shot")
+            while (i + 1 < argc && argv[i + 1][0] != '-') shotTimes.push_back((float)std::atof(argv[++i]));
+        else if (a == "--cam" && i + 3 < argc) {
+            camYaw = (float)std::atof(argv[++i]); camPitch = (float)std::atof(argv[++i]); camDist = (float)std::atof(argv[++i]);
+        }
+    }
+    glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGBA | GLUT_DEPTH | GLUT_MULTISAMPLE);
+    glutInitWindowSize(winW, winH);
+    glutCreateWindow("bukangi");
+    if (HWND h = FindWindowA(nullptr, "bukangi")) SetWindowTextW(h, L"드론 군집 — 부캉이의 바다 귀환");
+
+    loadGL();
+    initShader();
+    buildGlowTexture();
+    glEnable(GL_MULTISAMPLE);
+
+    std::mt19937 starRng(3);
+    std::uniform_real_distribution<float> U(-1, 1);
+    for (int i = 0; i < 700; i++) {
+        V3 p(U(starRng), std::fabs(U(starRng)) * 0.8f + 0.05f, U(starRng));
+        bgStars.push_back(p * (100.0f / len(p)));
+    }
+
+    resetShow();
+    int nLine = 0, nShark = 0;
+    for (auto& d : drones) (d.role == R_LINE ? nLine : nShark)++;
+    std::printf("드론 군집 — 부캉이의 바다 귀환 (수로 경계 %d대 · 부캉이 %d대)\n", nLine, nShark);
+    std::printf("조작: 마우스 끌기·방향키 = 카메라 회전 | 휠 = 확대·축소 | 스페이스 = 일시정지 | F = 따라가기\n");
+    std::printf("      +/- = 재생 속도 | [ ] = 유영 진폭 | 1~%d = 씬 이동 | R = 처음부터 | ESC = 종료\n\n", SCENE_COUNT);
+
+    glutDisplayFunc(display);
+    glutReshapeFunc(reshape);
+    glutKeyboardFunc(keyboard);
+    glutSpecialFunc(special);
+    glutMouseFunc(mouse);
+    glutMotionFunc(motion);
+    glutTimerFunc(16, tick, 0);
+    glutMainLoop();
+    return 0;
+}
