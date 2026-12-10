@@ -1301,7 +1301,7 @@ int main(int argc, char** argv) {
     glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGBA | GLUT_DEPTH | GLUT_MULTISAMPLE);
     glutInitWindowSize(winW, winH);
     glutCreateWindow("bukangi");
-    if (HWND h = FindWindowA(nullptr, "bukangi")) SetWindowTextW(h, L"드론 군집 — 부캉이의 바다 귀환");
+    if (HWND h = FindWindowA(nullptr, "bukangi")) SetWindowTextW(h, L"부캉이의 바다 귀환");
 
     loadGL();
     initShader();
@@ -1320,7 +1320,7 @@ int main(int argc, char** argv) {
     resetShow();
     int nLine = 0, nShark = 0, nCrowd = 0, nSea = 0;
     for (auto& d : drones) (d.role == R_LINE ? nLine : d.role == R_SHARK ? nShark : d.role == R_CROWD ? nCrowd : nSea)++;
-    std::printf("드론 군집 — 부캉이의 바다 귀환 (수로 경계 %d대 · 부캉이 %d대 · 관람객 %d대 · 바닷속 %d대)\n", nLine, nShark, nCrowd, nSea);
+    std::printf("부캉이의 바다 귀환 (수로 경계 %d대 · 부캉이 %d대 · 관람객 %d대 · 바닷속 %d대)\n", nLine, nShark, nCrowd, nSea);
     std::printf("조작: 마우스 끌기·방향키 = 카메라 회전 | 휠 = 확대·축소 | 스페이스 = 일시정지 | F = 따라가기\n");
     std::printf("      +/- = 재생 속도 | [ ] = 유영 진폭 | 1~%d = 씬 이동 | R = 처음부터 | ESC = 종료\n\n", SCENE_COUNT);
 
