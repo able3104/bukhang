@@ -59,10 +59,40 @@ const float LINE_GAP = 0.5f;       // 경계 드론 간격
 const float SHARK_Y = -0.55f;      // 부캉이 척추 높이(수면 아래, 등지느러미만 수면 위로)
 const float SHARK_L = 4.0f;        // 부캉이 몸길이(머리 끝 ~ 꼬리지느러미 끝)
 
-// 씬 1 유영 파동 매개변수: 좁은 수로라 진폭을 작게 제한한다
-float waveA = 0.50f;               // 진폭 A (라디안, 꼬리 쪽 최대 굽힘각) — 크게 휘며 헤엄친다
-float waveW = 2 * PI * 0.95f;      // 각진동수 ω (초당 0.95번 꼬리를 친다)
+// 씬 1 유영 파동 매개변수
+float waveA = 0.50f;               // 기준 진폭 A (라디안, 꼬리 쪽 최대 굽힘각) — [ ] 키로 조절
 float waveK = 2 * PI / 3.6f;       // 파수 k (파장 3.6 — 몸길이에 파동이 약 한 번)
+
+// ───────────── 유영 리듬 (힘 e 의 키프레임) ─────────────
+// 부캉이가 내는 힘 e(0~1)를 시각별 키프레임으로 정하고, 그 사이는 이징 보간한다.
+// 꼬리 치는 빈도 · 진폭 · 전진 속도가 모두 e 를 따른다 → 조심 → 멈칫 → 돌진 → 활주 → 순항
+struct Key { float t, e; };
+const Key RHYTHM[] = {
+    {0.0f, 0.00f}, {11.0f, 0.00f},
+    {15.0f, 0.35f}, {20.0f, 0.35f},                  // 조심스럽게 전진
+    {21.0f, 0.04f},                                  // 멈칫 — 거의 멈춘다
+    {22.2f, 0.04f}, {22.5f, 0.45f}, {23.0f, 0.04f},  // 꼬리를 한 번 움찔
+    {24.4f, 0.04f}, {24.9f, 1.00f}, {27.5f, 1.00f},  // 돌진 — 꼬리를 세게 친다
+    {28.6f, 0.10f}, {31.5f, 0.10f},                  // 활주 — 꼬리를 멈추고 미끄러진다
+    {33.5f, 0.55f}, {99.0f, 0.55f},                  // 순항
+};
+float effortAt(float t) {
+    const int n = sizeof(RHYTHM) / sizeof(RHYTHM[0]);
+    for (int i = 0; i + 1 < n; i++)
+        if (t < RHYTHM[i + 1].t) {
+            float u = (t - RHYTHM[i].t) / (RHYTHM[i + 1].t - RHYTHM[i].t);
+            float e = RHYTHM[i].e + (RHYTHM[i + 1].e - RHYTHM[i].e) * (u * u * (3 - 2 * u));
+            if (t > 33.5f) e += 0.08f * std::sin(0.7f * t);   // 순항 중 은은한 강약
+            return e;
+        }
+    return RHYTHM[n - 1].e;
+}
+
+// 유영 상태: 시간에 따라 적분한다(빈도 · 속도가 변하므로 ωt 대신 위상을 누적)
+float swimPhase = 0;     // 파동 위상 φ = ∫ω dt
+float swimV = 0;         // 전진 속도(관성 있음)
+float curA = 0;          // 현재 진폭
+float effort = 0;        // 현재 힘 e
 
 // ───────────── 드론 ─────────────
 enum Role { R_LINE, R_SHARK };
@@ -164,24 +194,34 @@ std::vector<SharkPt> buildSharkShape() {
 // 을 머리 쪽부터 차례로 적분해 척추 곡선을 만든다. 평균 옆 변위를 빼서 머리도 살짝 흔들리게 한다.
 const int SPINE_N = 80;
 V3 spineP[SPINE_N + 1], spineT[SPINE_N + 1];   // 척추 위치 · 꼬리 방향 접선
-float headX = -6;
+const float HEAD_X0 = -6.5f;   // 형상을 갖추는 자리(머리 x)
+float headX = HEAD_X0;
 
-float sharkHeadX(float t) {
-    // 10초까지 제자리에서 형상을 갖추고, 이후 천천히 전진(조심스럽게 — 초속 0.32)
-    const float x0 = -6.5f, v = 0.45f, t1 = 10.0f, ramp = 3.0f;
-    if (t < t1) return x0;
-    float d = t - t1;
-    return x0 + v * (d < ramp ? d * d / (2 * ramp) : d - ramp / 2);
+void resetSwim() {
+    swimPhase = 0; swimV = 0; effort = 0; headX = HEAD_X0;
+    curA = waveA * 0.35f;
 }
 
-void updateSpine(float t) {
-    headX = sharkHeadX(t);
+// 한 프레임 유영 상태 적분
+void integrateSwim(float t, float dt) {
+    effort = effortAt(t);
+    float freq = 0.35f + 0.95f * effort;               // 꼬리 치는 빈도(Hz): 0.35 ~ 1.3
+    float targetA = waveA * (0.35f + 0.90f * effort);  // 힘이 셀수록 크게 휜다
+    curA += (targetA - curA) * std::min(1.0f, 3.0f * dt);
+    swimPhase += 2 * PI * freq * dt;
+    // 전진 속도: 힘을 내면 빠르게 붙고(2.0), 힘을 빼면 천천히 줄어든다(0.6) → 돌진 뒤 미끄러짐
+    float targetV = t < 11.0f ? 0.0f : 0.08f + 0.95f * effort;
+    swimV += (targetV - swimV) * std::min(1.0f, (targetV > swimV ? 2.0f : 0.6f) * dt);
+    headX += swimV * dt;
+}
+
+void updateSpine() {
     float ds = SHARK_L / SPINE_N;
     float z[SPINE_N + 1], x[SPINE_N + 1], theta[SPINE_N + 1];
     for (int i = 0; i <= SPINE_N; i++) {
         float s = i * ds;
         float env = 0.30f + 0.70f * (s / SHARK_L);   // 머리부터 몸 전체가 함께 휜다
-        theta[i] = waveA * env * std::sin(waveW * t - waveK * s);
+        theta[i] = curA * env * std::sin(swimPhase - waveK * s);
     }
     x[0] = 0; z[0] = 0;
     for (int i = 1; i <= SPINE_N; i++) {
@@ -192,7 +232,7 @@ void updateSpine(float t) {
     float mean = 0;
     for (int i = 0; i <= SPINE_N; i++) mean += z[i];
     mean /= SPINE_N + 1;
-    float bob = 0.12f * std::sin(waveW * 0.5f * t);   // 위아래로도 크게 출렁인다
+    float bob = 0.12f * std::sin(swimPhase * 0.5f);   // 꼬리 박자의 절반으로 위아래로 출렁인다
     for (int i = 0; i <= SPINE_N; i++) spineP[i] = V3(headX + x[i], SHARK_Y + bob, z[i] - mean);
     for (int i = 0; i <= SPINE_N; i++) {
         int a = max(0, i - 1), b = min(SPINE_N, i + 1);
@@ -245,7 +285,8 @@ void resetShow() {
         }
 
     // 부캉이 드론: 높은 공중에 흩어져 있다가 내려와 상어 형상을 이룬다
-    updateSpine(0);
+    resetSwim();
+    updateSpine();
     for (auto& p : buildSharkShape()) {
         Drone d;
         d.role = R_SHARK;
@@ -261,7 +302,7 @@ void resetShow() {
 }
 
 void updateDrones() {
-    updateSpine(simTime);
+    updateSpine();
     for (auto& d : drones) {
         V3 target = d.role == R_LINE ? d.off : sharkPoint(d.off);
         float u = (simTime - d.t0) / d.dur;
@@ -274,7 +315,8 @@ void updateDrones() {
             float ripple = 0.80f + 0.20f * std::sin(1.2f * simTime - 0.55f * d.off.x);
             d.bright = on * ripple;
         } else {
-            d.bright = on * (0.85f + 0.15f * std::sin(3.0f * simTime + d.phase));
+            // 힘을 낼수록 몸 전체가 밝아진다(돌진 때 가장 밝게)
+            d.bright = on * (0.72f + 0.10f * std::sin(3.0f * simTime + d.phase) + 0.25f * effort);
         }
     }
 }
@@ -291,6 +333,7 @@ void processScenes() {
 
 void step(float dt) {
     simTime += dt;
+    integrateSwim(simTime, dt);
     processScenes();
     updateDrones();
 }
@@ -473,8 +516,9 @@ void drawHud() {
     glDisable(GL_DEPTH_TEST);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glColor4f(0.8f, 0.85f, 0.95f, 0.9f);
-    char buf[96];
-    std::snprintf(buf, sizeof buf, "%d/%d   %.1fs   x%.2g   A=%.2f%s%s", curScene + 1, SCENE_TOTAL, simTime, speed, waveA,
+    char buf[128];
+    std::snprintf(buf, sizeof buf, "%d/%d   %.1fs   x%.2g   A=%.2f (%.2f)   e=%.2f   v=%.2f%s%s", curScene + 1, SCENE_TOTAL,
+                  simTime, speed, curA, waveA, effort, swimV,
                   follow ? "   [F]" : "", paused ? "   ||" : "");
     glRasterPos2i(14, winH - 24);
     glutBitmapString(GLUT_BITMAP_HELVETICA_18, (const unsigned char*)buf);
